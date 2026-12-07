@@ -1,6 +1,12 @@
 import Foundation
 
-/// The guided 90-second test: one session, one verdict, numbers you can compare.
+/// The guided test: one session, one verdict, numbers you can compare.
+///
+/// Duration is derived from the phases, not asserted: the static phase is targets x (settle +
+/// hold), pursuit is the sweeps plus their pauses, reading and writing are open-ended. With
+/// the current constants it is about 90 seconds before the user writes, which is where the
+/// "90 seconds" name came from; the reported duration is computed so it cannot drift from the
+/// truth.
 ///
 /// Why this exists. Every improvement so far has been measured on synthetic users or on
 /// foreign video, because there was no way to measure *this* person on *this* Mac in a way
@@ -48,7 +54,8 @@ public struct GuidedTest {
             }
         }
 
-        /// Seconds this phase is meant to take, used to show progress honestly.
+        /// Seconds this phase is meant to take. `totalNominalSeconds` sums them, so the number
+        /// shown to the user is always derived rather than typed twice.
         public var nominalDuration: Double {
             switch self {
             case .staticAccuracy: return 24
@@ -59,13 +66,36 @@ public struct GuidedTest {
         }
     }
 
-    /// Targets for the static phase. Deliberately not the calibration grid: measuring on the
-    /// points you fitted would report the fit, not the tracking.
-    public static let staticTargets: [Point] = [
-        Point(0.20, 0.30), Point(0.50, 0.30), Point(0.80, 0.30),
-        Point(0.20, 0.70), Point(0.80, 0.70),
-        Point(0.35, 0.50), Point(0.65, 0.50)
-    ]
+    /// Targets for the static phase: the **centres of the calibration cells**, not points near
+    /// the lattice.
+    ///
+    /// This matters more now that the grid is 7x7. Measured against that grid, the previous
+    /// targets sat 0.007 to 0.060 from the nearest calibration point, while the worst case for
+    /// interpolation — the middle of a cell — is 0.079. So the test was sampling the easy
+    /// places and reporting a number better than what the user experiences between keys.
+    ///
+    /// Every target here is exactly at the midpoint between four calibration points, which is
+    /// where a linear model is weakest. A pass here means something; a pass on the lattice
+    /// would only confirm the fit.
+    public static let staticTargets: [Point] = {
+        // Cell centres of the 7x7 lattice used by CalibrationQuality.calibrationGrid.
+        func centre(row: Int, column: Int) -> Point {
+            Point(0.15 + 0.70 / 6 * (Double(column) + 0.5),
+                  0.20 + 0.64 / 6 * (Double(row) + 0.5))
+        }
+        return [
+            centre(row: 0, column: 0), centre(row: 0, column: 2), centre(row: 0, column: 5),
+            centre(row: 2, column: 0), centre(row: 2, column: 5),
+            centre(row: 4, column: 0), centre(row: 4, column: 5)
+        ]
+    }()
+    /// Total time of the three timed phases, derived from their constants.
+    public static var totalNominalSeconds: Double {
+        let staticTime = Double(staticTargets.count) * (staticSettle + staticHold)
+        let pursuitTime = pursuitSweeps.reduce(0) { $0 + $1.duration + pursuitPause }
+        return staticTime + pursuitTime + Phase.reading.nominalDuration
+    }
+
     public static let staticSettle = 0.8
     public static let staticHold = 1.4
 

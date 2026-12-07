@@ -616,11 +616,13 @@ check(MotionCheck.target(at: -1).x == MotionCheck.start.x
       "sweep clamps outside its range instead of leaving the board")
 
 // Calibration grid: the shape the tests and the UI depend on.
-check(CalibrationQuality.calibrationGrid.count == 13,
-      "calibration grid has 13 points (\(CalibrationQuality.calibrationGrid.count))")
+// 7x7 lattice plus the neutral strip centre. The count is asserted so a change to the grid
+// cannot silently alter the calibration time or the fit conditioning.
+check(CalibrationQuality.calibrationGrid.count == 50,
+      "calibration grid has 50 points (\(CalibrationQuality.calibrationGrid.count))")
 check(CalibrationQuality.calibrationGrid.allSatisfy { $0.x >= 0 && $0.x <= 1 && $0.y >= 0 && $0.y <= 1 },
       "every calibration point is on the board")
-check(Set(CalibrationQuality.calibrationGrid.map { "\($0.x)-\($0.y)" }).count == 13,
+check(Set(CalibrationQuality.calibrationGrid.map { "\($0.x)-\($0.y)" }).count == 50,
       "no duplicated calibration point")
 // Calibration and verification must not share points: measuring on the points you fitted
 // hides overfitting. Overlap is allowed only far from a verification point.
@@ -1091,4 +1093,50 @@ let tilesEmpty = RecoveryPresentation.tiles(for: RecoveryStack())
 check(!tilesEmpty.undoEnabled && !tilesEmpty.continueEnabled,
       "with nothing to undo or resume, both tiles are disabled rather than lying")
 
-print("\(checks) checks passed; recovery, guided test, motion gating, robust fit and tracking included")
+
+// MARK: - Calibration cost and expected accuracy (the user-facing promises)
+
+// The two numbers the user agreed to: it takes about 74 s, and it lands below the drift floor.
+let gridCount = CalibrationQuality.calibrationGrid.count
+let perPoint = CalibrationQuality.settleSeconds + Double(CalibrationQuality.samplesPerPoint) / 30.0
+let totalSeconds = Double(gridCount) * perPoint
+check(gridCount == 50, "the grid is 7x7 plus the neutral strip (\(gridCount))")
+check(totalSeconds > 60 && totalSeconds < 90,
+      String(format: "calibration takes about a minute and a quarter (%.0f s)", totalSeconds))
+check(CalibrationQuality.samplesPerPoint == 30,
+      "30 samples per point, the number the accuracy estimate assumed")
+
+// Expected error: model (from spacing) plus sampling, in quadrature. 49 model points give
+// 0.0081; the neutral strip point does not change the spacing meaningfully.
+let spacing = 0.70 / 6.0
+let modelError = 0.0081 * pow(spacing / 0.10, 2)
+let samplingError = 0.035 / sqrt(Double(CalibrationQuality.samplesPerPoint))
+let expectedError = sqrt(modelError * modelError + samplingError * samplingError)
+check(expectedError < 0.026,
+      String(format: "expected error is below the physiological drift floor (%.4f vs 0.026)", expectedError))
+check(expectedError < 0.015,
+      String(format: "and comfortably inside the wrong-key cliff (%.4f vs 0.025)", expectedError))
+
+
+// The guided test must probe where the model is weakest, and must refuse to run without a
+// calibration. Both are regressions that would make its numbers flattering or meaningless.
+let guidedTargets = GuidedTest.staticTargets
+let gridPoints = CalibrationQuality.calibrationGrid
+let nearestGridDistances = guidedTargets.map { t in gridPoints.map { t.distance($0) }.min() ?? 9 }
+check(nearestGridDistances.allSatisfy { $0 > 0.05 },
+      "guided targets are far from calibration points, not on them (\(nearestGridDistances.map { ($0 * 1000).rounded() / 1000 }))")
+let worstCase = 0.70 / 6 / sqrt(2)   // distance from a cell centre to its nearest lattice point
+check(nearestGridDistances.allSatisfy { abs($0 - worstCase) < 0.02 || $0 > worstCase },
+      "guided targets sit at or beyond the worst case for interpolation")
+// The duration shown to the user is derived from the phase constants, so it cannot disagree
+// with what actually happens. Measured: the timed phases sum to about 43 s, not the 90 the
+// feature was named after — the old name was wrong, not the constants.
+let nominal = GuidedTest.totalNominalSeconds
+let staticTime = Double(GuidedTest.staticTargets.count) * (GuidedTest.staticSettle + GuidedTest.staticHold)
+let pursuitTime = GuidedTest.pursuitSweeps.reduce(0.0) { $0 + $1.duration + GuidedTest.pursuitPause }
+check(abs(nominal - (staticTime + pursuitTime + GuidedTest.Phase.reading.nominalDuration)) < 0.001,
+      "the reported duration is the sum of its phases")
+check(nominal > 35 && nominal < 60,
+      String(format: "the timed phases take about %.0f s before writing", nominal))
+
+print("\(checks) checks passed; guided targets, calibration cost, recovery and tracking included")

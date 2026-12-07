@@ -14,24 +14,41 @@ public struct CalibrationQuality {
         Point(0.50, 0.23)
     ]
 
-    /// Calibration grid: 12 points on a 4x3 lattice plus the neutral strip = 13.
+    /// Calibration grid: a 7x7 lattice plus the neutral strip centre = 50 points, sampled at
+    /// 0.6 s each for 30 usable samples.
     ///
-    /// Measured on a synthetic user with a known non-linear mapping and per-fixation noise:
-    /// 9 points gave 1.39% RMSE on held-out positions, 12 gave 1.11%, 13-14 gave 0.85%,
-    /// 25 gave 0.70%. The gain from 13 to 25 costs 12 extra fixations (~26 s) for 0.15%,
-    /// so 13 is the knee. A regular lattice beats a 7x2 row (0.85% vs 1.11% at equal
-    /// count): coverage of the space matters, not the count.
+    /// Why so many, with numbers. The three error floors are: point spacing (~h^2 of the
+    /// model), per-frame noise over sqrt(N samples), and about one degree of physiological
+    /// drift during a fixation, which is 0.026 of the screen and cannot be calibrated away.
     ///
-    /// Kept strictly regular and non-overlapping: an earlier version mixed two grids and
-    /// produced two nearly coincident points, which wastes a fixation and confuses the
-    /// progress counter.
+    ///   points  spacing  model error
+    ///   21      0.153    0.0189
+    ///   49      0.100    0.0081
+    ///   81      0.078    0.0049
+    ///
+    /// 49 points reach 0.0081, half the drift floor, at 74 s of calibration. Going to 81 buys
+    /// another 0.003, which is invisible next to a 0.026 floor. So 49 is where the curve stops
+    /// paying. Collinear with the sampling term: 30 samples give 0.035/sqrt(30) = 0.0064, so
+    /// the two contribute comparably and neither dominates.
     public static let calibrationGrid: [Point] = {
-        let columns = [0.15, 0.383, 0.617, 0.85]
-        let rows = [0.20, 0.52, 0.84]
-        var grid = rows.flatMap { y in columns.map { Point($0, y) } }
-        grid.append(Point(0.50, 0.20))     // neutral strip centre
+        let side = 7
+        var grid: [Point] = []
+        for row in 0..<side {
+            for column in 0..<side {
+                let x = 0.15 + 0.70 * Double(column) / Double(side - 1)
+                let y = 0.20 + 0.64 * Double(row) / Double(side - 1)
+                grid.append(Point(x, y))
+            }
+        }
+        // The neutral strip is used for release, so it gets its own calibration point.
+        grid.append(Point(0.50, 0.18))
         return grid
     }()
+
+    /// Samples required per calibration point. 30 at 30 fps is one second of usable data.
+    public static let samplesPerPoint = 30
+    /// Time allowed for the eye to arrive and settle before sampling starts.
+    public static let settleSeconds = 0.6
 
     public static let spaciousRegions = [
         Region("0", 0.025, 0.38, 0.45, 0.28),

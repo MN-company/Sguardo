@@ -134,7 +134,7 @@ struct SettingsView: View {
                 Text("Se il promemoria di sistema non appare: in Accessibilità premi +, scegli \(Bundle.main.bundleURL.lastPathComponent) da \(Bundle.main.bundleURL.deletingLastPathComponent().path) e riavvia Sguardo. Il percorso dell'app resta fisso proprio perché macOS ricordi il permesso.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
-                    Button("Prova guidata di 90 secondi") { model.beginGuidedTest() }
+                    Button("Prova guidata") { model.beginGuidedTest() }
                         .disabled(model.demo || model.calibrating)
                     Text("Misura precisione, ritardo, falsi tocchi e costo per carattere. Un riepilogo numerico da confrontare dopo ogni modifica.")
                         .font(.caption).foregroundStyle(.secondary)

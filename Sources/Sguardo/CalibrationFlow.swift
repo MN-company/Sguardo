@@ -40,7 +40,9 @@ extension Model {
             status = notice
             pendingLoadNotice = nil
         }
-        calibrationMessage = "Calibrazione 1/\(targets.count) • guarda il punto; attesa automatica. Esc per annullare."
+        let seconds = Int((Double(targets.count) * (CalibrationQuality.settleSeconds
+            + Double(CalibrationQuality.samplesPerPoint) / 30.0)).rounded())
+        calibrationMessage = "Calibrazione 1/\(targets.count) • circa \(seconds) secondi in tutto. Esc per annullare."
     }
 
     func beginDriftCheck(checkingSavedCalibration: Bool = false) {
@@ -70,9 +72,11 @@ extension Model {
         if stageStart == nil { stageStart = time }
         let duration = time - (stageStart ?? time)
         elapsed = duration
-        if duration > 0.8 { driftSamples.append(point) }
-        calibrationProgress = min(1, max(0, (duration - 0.8) / 1.4))
-        guard duration >= 2.2, driftSamples.count >= 12 else { return }
+        if duration > CalibrationQuality.settleSeconds { driftSamples.append(point) }
+        let window = Double(CalibrationQuality.samplesPerPoint) / 30.0
+        calibrationProgress = min(1, max(0, (duration - CalibrationQuality.settleSeconds) / window))
+        guard duration >= CalibrationQuality.settleSeconds + Double(CalibrationQuality.samplesPerPoint) / 30.0 * 0.85,
+              driftSamples.count >= CalibrationQuality.samplesPerPoint else { return }
         calibrationProgress = 0
         if anchor == 0 {
             firstAnchorSamples = driftSamples
@@ -114,9 +118,13 @@ extension Model {
     func collect(_ o: Observation) {
         if stageStart == nil { stageStart = o.time }
         elapsed = o.time - stageStart!
-        if elapsed > 0.8 { collected.append(o) }
-        calibrationProgress = min(1, max(0, (elapsed - 0.8) / 1.4))
-        guard elapsed >= 2.2, collected.count >= 12 else { return }
+        // Sampling now starts after the shorter settle and needs more samples: 30 instead of
+        // 12. The duration is derived, not fixed, so changing either number stays consistent.
+        if elapsed > CalibrationQuality.settleSeconds { collected.append(o) }
+        let samplingWindow = Double(CalibrationQuality.samplesPerPoint) / 30.0
+        calibrationProgress = min(1, max(0, (elapsed - CalibrationQuality.settleSeconds) / samplingWindow))
+        guard elapsed >= CalibrationQuality.settleSeconds + samplingWindow * 0.85,
+              collected.count >= CalibrationQuality.samplesPerPoint else { return }
         calibrationProgress = 0
         let mean = Self.trimmedMean(collected.map(\.features))
         let retryingValidation = validation && index == targets.count

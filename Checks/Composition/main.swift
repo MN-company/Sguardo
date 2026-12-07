@@ -267,9 +267,12 @@ private func checkSimulatedGaze(_ model: Model) {
             let target = model.target
             let index = model.index
             let validating = model.validation
-            for frameNumber in 0..<82 {
+            // Enough frames for the settle plus the required samples. Derived from the real
+            // constants so raising the sample count does not silently break the harness.
+            let framesPerPoint = Int((CalibrationQuality.settleSeconds + Double(CalibrationQuality.samplesPerPoint) / 30.0) * 30) + 20
+            for frameNumber in 0..<framesPerPoint {
                 guard model.calibrating, model.index == index, model.validation == validating else { break }
-                if frameNumber == 35 {
+                if frameNumber == framesPerPoint / 2 {
                     time += 0.15
                     model.receive(nil, now: time)
                 }

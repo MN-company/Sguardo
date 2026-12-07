@@ -1,7 +1,8 @@
 import Foundation
 import GazeCore
 
-/// Runs the guided 90-second test through the real pipeline.
+/// Runs the guided test through the real pipeline. The timed phases sum to about 43 s
+/// before the writing stage; the feature was named "90 seconds" and the number was wrong.
 ///
 /// The orchestration lives here, not in the engine, because the phases need the live model:
 /// static targets need the calibrated gaze, pursuit needs raw predictions with timestamps,
@@ -12,6 +13,15 @@ extension Model {
     func beginGuidedTest() {
         guard !demo else {
             status = "La prova guidata richiede la webcam."
+            return
+        }
+        // Without a verified calibration `calibration.predict` returns nil, no sample reaches
+        // the test, and it would conclude "segnale instabile" — blaming the signal for a
+        // missing mapping. Say what is actually missing.
+        guard isReady else {
+            status = "Serve prima una calibrazione verificata. La prova misura il tracking, non lo sostituisce."
+            DiagnosticLog.shared.warning(.session, "guided_test_needs_calibration",
+                                         ["readiness": String(describing: readiness)])
             return
         }
         guidedReport = nil
