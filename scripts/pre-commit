@@ -1,0 +1,45 @@
+#!/bin/zsh
+# Pre-commit hook: refuse a commit that does not compile or does not pass the checks.
+#
+# A Git history is only worth having if each point in it can be trusted. A commit that breaks
+# the build turns `git bisect` into a lottery, and this project's main risk has already been
+# demonstrated: an edit deleted a few hundred lines and only the test suite caught it.
+#
+# Fast path: the core checks take about ten seconds and cover the algorithms. The composition
+# flow is slower, so it runs only when the app sources or its tests changed.
+if [ -z "${ZSH_VERSION:-}" ]; then exec /bin/zsh "$0" "$@"; fi
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+changed=$(git diff --cached --name-only --diff-filter=ACM)
+
+if print -r -- "$changed" | grep -qE '^Sources/|^Checks/|^Package\.swift'; then
+    printf '%s\n' "pre-commit: compilazione…"
+    if ! swift build -c debug >/tmp/sguardo-precommit-build.log 2>&1; then
+        printf '%s\n' "pre-commit: la build fallisce. Commit bloccato."
+        tail -20 /tmp/sguardo-precommit-build.log
+        exit 1
+    fi
+
+    printf '%s\n' "pre-commit: controlli del core…"
+    if ! ./scripts/check.sh >/tmp/sguardo-precommit-check.log 2>&1; then
+        printf '%s\n' "pre-commit: i controlli del core falliscono. Commit bloccato."
+        grep -E "^FAIL|error:" /tmp/sguardo-precommit-check.log | head -10
+        exit 1
+    fi
+    printf '%s\n' "pre-commit: $(tail -1 /tmp/sguardo-precommit-check.log)"
+fi
+
+# The composition flow exercises Model and the keyboard, which is where the destructive edit
+# happened. Run it whenever that code or its checks change.
+if print -r -- "$changed" | grep -qE '^Sources/Sguardo/|^Checks/Composition/|^scripts/check-composition'; then
+    printf '%s\n' "pre-commit: flussi di composizione…"
+    if ! ./scripts/check-composition.sh >/tmp/sguardo-precommit-composition.log 2>&1; then
+        printf '%s\n' "pre-commit: la composizione fallisce. Commit bloccato."
+        grep -E "Precondition|error:" /tmp/sguardo-precommit-composition.log | head -10
+        exit 1
+    fi
+    printf '%s\n' "pre-commit: composizione superata"
+fi
+
+exit 0
