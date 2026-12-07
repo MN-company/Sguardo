@@ -1,0 +1,21 @@
+phase,frames,valid
+calibration,8,8
+calibration,9,9
+calibration,8,7
+calibration,8,8
+calibration,9,9
+calibration,9,9
+calibration,8,8
+calibration,9,8
+calibration,8,7
+validation,18,18
+validation,18,17
+validation,18,18
+validation,18,18
+validation,18,18
+validation,18,18
+validation,18,18
+validation,17,17
+validation,13,13
+BlazeGaze plus affine: RMSE 0.1431, max 0.2247, worst fixation RMS jitter 0.3029
+Processing median 30.6 ms; p95 33.1 ms

@@ -1,0 +1,10 @@
+[0/1] Planning build
+Building for production...
+[0/4] Write sources
+[1/4] Write swift-version--1AB21518FC5DEDBE.txt
+[3/5] Compiling GazeVision VisionLandmarks.swift
+[4/6] Compiling Sguardo App.swift
+[4/6] Write Objects.LinkFileList
+[5/6] Linking Sguardo
+Build of product 'Sguardo' complete! (16.26s)
+App: /Users/mnbrain/.gemini/antigravity/scratch/Sguardo/dist/Sguardo.app

@@ -1,0 +1,33 @@
+Tracker: Apple Vision
+phase,start_s,end_s,target_x,target_y,frames,valid
+calibration,14.026,14.876,0.027778,0.05891,26,26
+calibration,15.779,16.629,0.5,0.05891,25,25
+calibration,17.732,18.582,0.972222,0.05891,26,26
+calibration,20.581,21.431,0.027778,0.499264,25,25
+calibration,23.105,23.955,0.5,0.499264,25,25
+calibration,26.049,26.899,0.972222,0.499264,25,25
+calibration,29.47,30.32,0.027778,0.94109,25,25
+calibration,31.301,32.151,0.5,0.94109,25,25
+calibration,34.691,35.541,0.972222,0.94109,26,24
+validation,35.93,37.77,0.027778,0.05891,56,56
+validation,38.92,40.77,0.5,0.05891,56,56
+validation,41.93,43.76,0.972222,0.05891,55,55
+validation,44.92,46.76,0.027778,0.499264,55,55
+validation,47.92,49.77,0.5,0.499264,56,56
+validation,50.94,52.71,0.972222,0.499264,53,53
+validation,54.08,55.76,0.027778,0.94109,50,50
+validation,56.92,58.76,0.5,0.94109,55,55
+validation,59.94,61.4,0.972222,0.94109,43,43
+Tracker processing median 6.3 ms; p95 7.4 ms
+Independent validation (9 points, normalized coordinates)
+signal,rmse,max_error
+combined,0.1167,0.1929
+eyes,0.1162,0.1939
+pose,0.5275,0.6469
+Eye evidence gate: passed
+Exploratory pose penalty sweep; confirm on a separate recording
+pose_penalty,combined_rmse,combined_max_error,eye_evidence
+0.025,0.1171,0.1918,passed
+0.050,0.1167,0.1929,passed
+0.075,0.1165,0.1932,passed
+0.100,0.1164,0.1934,passed

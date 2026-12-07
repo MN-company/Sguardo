@@ -1,0 +1,6 @@
+/Users/mnbrain/.gemini/antigravity/scratch/Sguardo/dist/Sguardo.app: valid on disk
+/Users/mnbrain/.gemini/antigravity/scratch/Sguardo/dist/Sguardo.app: satisfies its Designated Requirement
+/Users/mnbrain/.gemini/antigravity/scratch/Sguardo/dist/Sguardo.app/Contents/Info.plist: OK
+/Users/mnbrain/.gemini/antigravity/scratch/Sguardo/dist/Sguardo.app/Contents/MacOS/Sguardo: Mach-O 64-bit executable arm64
+Demo senza webcam: processo attivo dopo 4 s; arrestato dopo il controllo. Interfaccia e permessi reali non verificati.
+Interfaccia nativa, modalità demo: tasti 2 → 1 aprono Parole e inseriscono «ciao» nella composizione. I tasti 3 → 1 aprono Correggi e annullano l’inserimento. Entrambi gli esiti verificati nella finestra. La demo non esercita webcam né inserimento in altre app.

@@ -1,0 +1,346 @@
+import Foundation
+import GazeCore
+
+extension Model {
+    func beginCalibration() {
+        guard !demo else { return }
+        DiagnosticLog.shared.info(.calibration, "begin",
+                                  ["grid": CalibrationQuality.calibrationGrid.count,
+                                   "verification": CalibrationQuality.targets.count,
+                                   "page": page])
+        driftTimeout?.cancel()
+        driftTimeout = nil
+        driftAnchor = nil
+        recheckingSavedCalibration = false
+        firstAnchorSamples.removeAll()
+        driftOffset = Point(0, 0)
+        calibrationRetry?.cancel()
+        calibrationRetry = nil
+        compactVerificationDeadline = nil
+        calibrating = true
+        readiness = .needsCalibration
+        validation = false
+        retriedValidationRegion = nil
+        retriedFitPoint = nil
+        rows = []
+        validationFixations = []
+        validationFeatures = []
+        index = 0
+        stageStart = nil
+        collected = []
+        gaze = nil
+        dwell.reset()
+        isDwellLocked = dwell.locked
+        filter.reset()
+        recent = []
+        isPaused = false
+        targets = CalibrationQuality.calibrationGrid
+        target = targets[0]
+        if let notice = pendingLoadNotice {
+            status = notice
+            pendingLoadNotice = nil
+        }
+        calibrationMessage = "Calibrazione 1/\(targets.count) • guarda il punto; attesa automatica. Esc per annullare."
+    }
+
+    func beginDriftCheck(checkingSavedCalibration: Bool = false) {
+        guard !demo else {
+            page = "root"
+            status = "La verifica rapida richiede la webcam."
+            return
+        }
+        resetTracking()
+        recheckingSavedCalibration = checkingSavedCalibration
+        driftAnchor = 0
+        firstAnchorSamples.removeAll()
+        calibrating = true
+        showDriftTarget(0)
+        driftTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.finishDriftCheck(nil)
+        }
+    }
+
+    private func showDriftTarget(_ index: Int) {
+        target = DriftCheck.targets[index]
+        calibrationMessage = "Controllo deriva \(index + 1)/2 • guarda il punto"
+    }
+
+    func collectDrift(_ point: Point, time: Double, anchor: Int) {
+        if stageStart == nil { stageStart = time }
+        let duration = time - (stageStart ?? time)
+        elapsed = duration
+        if duration > 0.8 { driftSamples.append(point) }
+        calibrationProgress = min(1, max(0, (duration - 0.8) / 1.4))
+        guard duration >= 2.2, driftSamples.count >= 12 else { return }
+        calibrationProgress = 0
+        if anchor == 0 {
+            firstAnchorSamples = driftSamples
+            driftSamples.removeAll(keepingCapacity: true)
+            stageStart = nil
+            driftAnchor = 1
+            showDriftTarget(1)
+        } else {
+            finishDriftCheck(DriftCheck.correction(first: firstAnchorSamples, second: driftSamples))
+        }
+    }
+
+    private func finishDriftCheck(_ correction: Point?) {
+        guard driftAnchor != nil else { return }
+        driftTimeout?.cancel()
+        driftTimeout = nil
+        driftAnchor = nil
+        let checkingSavedCalibration = recheckingSavedCalibration
+        recheckingSavedCalibration = false
+        firstAnchorSamples.removeAll()
+        resetTracking()
+        calibrating = false
+        if let correction {
+            driftOffset = correction
+            personal.recordDrift(correction)
+            readiness = .ready
+            status = String(format: "Deriva verificata su due punti. Correzione %.1f%%.", correction.distance(Point(0, 0)) * 100)
+            page = "root"
+        } else if checkingSavedCalibration {
+            beginCalibration()
+            status = "La calibrazione salvata non regge. Avvio quella completa."
+        } else {
+            readiness = .needsCalibration
+            status = "Verifica deriva non riuscita. Riprova o esegui una calibrazione completa."
+            page = "calibration"
+        }
+    }
+
+    func collect(_ o: Observation) {
+        if stageStart == nil { stageStart = o.time }
+        elapsed = o.time - stageStart!
+        if elapsed > 0.8 { collected.append(o) }
+        calibrationProgress = min(1, max(0, (elapsed - 0.8) / 1.4))
+        guard elapsed >= 2.2, collected.count >= 12 else { return }
+        calibrationProgress = 0
+        let mean = Self.trimmedMean(collected.map(\.features))
+        let retryingValidation = validation && index == targets.count
+        let retryingFit = !validation && index == targets.count
+        let retryingRegion = retryingValidation ? retriedValidationRegion : nil
+        if validation {
+            var valFilter = AdaptiveFilter(cutoff: filterCutoff)
+            let smoothed = collected.compactMap { observation -> Point? in
+                guard let rawPt = calibration.predict(observation.features) else { return nil }
+                return valFilter.update(rawPt, time: observation.time)
+            }
+            if let retryingRegion {
+                validationFixations[retryingRegion] = smoothed
+                validationFeatures[retryingRegion] = (mean, target)
+            } else {
+                validationFixations.append(smoothed)
+                validationFeatures.append((mean, target))
+            }
+        } else if retryingFit, let outlier = retriedFitPoint, rows.indices.contains(outlier) {
+            rows[outlier] = (mean, target)
+            stats.log("calibration_outlier_replaced", ["index": outlier])
+        } else {
+            rows.append((mean, target))
+        }
+        collected = []
+        stageStart = nil
+        if retryingValidation || retryingFit {
+            // The repetition replaced a point in place; the sequence is complete again.
+            retriedFitPoint = nil
+            if !validation, refitCalibration() { return }
+            if validation, proceedToValidationEnd(mean.count, lastTime: o.time) { return }
+        }
+        if index < targets.count {
+            index += 1
+            if index < targets.count {
+                target = targets[index]
+                calibrationMessage = "\(validation ? "Verifica indipendente" : "Calibrazione") \(index + 1)/\(targets.count) • guarda il punto"
+                return
+            }
+        }
+        if !validation {
+            guard refitCalibration() else { return }
+            return
+        }
+        _ = proceedToValidationEnd(mean.count, lastTime: o.time)
+    }
+
+    /// Fits the calibration, retrying a single grossly inconsistent fixation once.
+    /// Returns true when the flow moved on (to validation, or to a single point retry).
+    @discardableResult
+    private func refitCalibration() -> Bool {
+        let penalties = FeatureLayout.penalties()
+        guard calibration.fitRobust(rows, penaltyShape: penalties) else {
+            status = "Calibrazione fallita"
+            beginCalibration()
+            return true
+        }
+        stats.log("calibration_fit", [
+            "lambda": calibration.diagnostics?.lambda ?? 0,
+            "dof": round((calibration.diagnostics?.effectiveDegreesOfFreedom ?? 0) * 100) / 100,
+            "gcv": round((calibration.diagnostics?.gcv ?? 0) * 1_000_000) / 1_000_000,
+            "inlier_fraction": calibration.diagnostics?.inlierFraction ?? 1,
+            "fit_error": round(calibration.error * 10000) / 10000
+        ])
+        let residuals: [Double] = rows.enumerated().compactMap { index, row in
+            calibration.predict(row.0).map { $0.distance(row.1) }
+        }
+        guard residuals.count == rows.count else { return false }
+        let sortedResiduals = residuals.sorted()
+        let median = sortedResiduals[sortedResiduals.count / 2]
+        if retriedFitPoint == nil,
+           let worst = residuals.indices.max(by: { residuals[$0] < residuals[$1] }),
+           residuals[worst] > max(0.08, median * 3.5) {
+            retriedFitPoint = worst
+            stats.log("calibration_outlier_retry", [
+                "index": worst,
+                "residual": round(residuals[worst] * 10000) / 10000,
+                "median_residual": round(median * 10000) / 10000
+            ])
+            index = targets.count                 // sentinel: waiting for the repeated point
+            target = targets[worst]
+            calibrationMessage = "Punto poco affidabile • ripetilo guardando il centro"
+            return true
+        }
+        // Derive the length from the data, never from a literal: a hard-coded 11 produced an
+        // 11-column baseline for a 12-column feature vector, so the pose guard indexed past the
+        // end and every frame was rejected as "head moved" — a silent, total tracking failure.
+        let featureCount = rows.first?.0.count ?? FeatureLayout.count
+        baseline = (0..<featureCount).map { i in rows.map { $0.0[i] }.reduce(0, +) / Double(rows.count) }
+        guard baseline.count == FeatureLayout.count else {
+            DiagnosticLog.shared.error(.calibration, "baseline_shape",
+                                       ["got": baseline.count, "expected": FeatureLayout.count])
+            status = "Calibrazione incompatibile con questa versione: ricalibra."
+            beginCalibration()
+            return true
+        }
+        validation = true
+        index = 0
+        targets = CalibrationQuality.targets
+        target = targets[0]
+        calibrationMessage = "Verifica indipendente 1/5 • guarda il punto"
+        return true
+    }
+
+    /// Completes the validation stage once every verification point has been seen.
+    /// Returns true when the flow moved on (retry, compact verification or finish).
+    @discardableResult
+    private func proceedToValidationEnd(_ featureCount: Int, lastTime: Double) -> Bool {
+        let required = CalibrationQuality.targets.count
+        let corners = Array(validationFixations.prefix(required))
+        let quality = CalibrationQuality(fixations: corners)
+        if let quality, retriedValidationRegion == nil, targets.count == required,
+           quality.regionHitRates.filter({ $0 < 0.60 }).count == 1 {
+            let weakRegion = quality.weakestRegionIndex
+            retriedValidationRegion = weakRegion
+            index = targets.count
+            target = targets[weakRegion]
+            calibrationMessage = "Ripeti solo questo punto • guarda il centro"
+            stats.log("calibration_region_retry", ["region": weakRegion, "hit_rate": quality.worstRegionHitRate])
+            return true
+        }
+        if let quality, quality.canVerifyCompact, targets.count == required,
+           !preferences.preferLargeTargets {
+            targets += CalibrationQuality.compactExtraTargets
+            index = required
+            target = targets[index]
+            compactVerificationDeadline = lastTime + 25
+            calibrationMessage = "Verifica tasti piccoli • guarda il punto"
+            return true
+        }
+        finishCalibration(quality, corners: corners)
+        return true
+    }
+
+    func checkCompactVerificationDeadline(now: Double) {
+        guard let deadline = compactVerificationDeadline, now >= deadline else { return }
+        let corners = Array(validationFixations.prefix(CalibrationQuality.targets.count))
+        finishCalibration(CalibrationQuality(fixations: corners), corners: corners)
+    }
+
+    private func finishCalibration(_ quality: CalibrationQuality?, corners: [[Point]]) {
+        compactVerificationDeadline = nil
+        let required = CalibrationQuality.targets.count
+        if let quality {
+            calibration.error = quality.rmse
+            layout = quality.layout
+            if layout == .compact && !quality.confirmsCompact(corners: corners, extra: Array(validationFixations.dropFirst(required))) {
+                layout = .spacious
+            }
+            precision = String(format: "RMSE %.1f%% · punto peggiore %.1f%% · oscillazione max %.1f%% · zona peggiore %.0f%%",
+                               quality.rmse * 100, quality.worstError * 100, quality.worstJitter * 100, quality.worstRegionHitRate * 100)
+        } else {
+            layout = .unavailable
+            precision = "Punti di verifica insufficienti"
+        }
+        let comparison = CalibrationComparison(fit: rows, validation: validationFeatures)
+        let supportsEyes = comparison?.supportsEyeControl == true
+        stats.log("calibration_validation", [
+            "fit_error": round(calibration.error * 10000) / 10000,
+            "val_rmse": round((quality?.rmse ?? 1) * 10000) / 10000,
+            "worst_error": round((quality?.worstError ?? 1) * 10000) / 10000,
+            "worst_region_hit_rate": quality?.worstRegionHitRate ?? 0,
+            "weakest_region_index": quality?.weakestRegionIndex ?? -1,
+            "worst_jitter": round((quality?.worstJitter ?? 1) * 10000) / 10000,
+            "layout": String(describing: layout),
+            "eyes_rmse": round((comparison?.errors[.eyes]?.rmse ?? 1) * 10000) / 10000,
+            "pose_rmse": round((comparison?.errors[.pose]?.rmse ?? 1) * 10000) / 10000,
+            "combined_rmse": round((comparison?.errors[.combined]?.rmse ?? 1) * 10000) / 10000,
+            "supports_eyes": supportsEyes
+        ])
+        DiagnosticLog.shared.info(.calibration, "validation_result", [
+            "layout": String(describing: layout),
+            "supports_eyes": supportsEyes,
+            "rmse": (quality?.rmse ?? 1),
+            "worst_error": (quality?.worstError ?? 1),
+            "worst_jitter": (quality?.worstJitter ?? 1),
+            "worst_hit_rate": (quality?.worstRegionHitRate ?? 0),
+            "fit_error": calibration.error,
+            "rows": rows.count
+        ])
+        guard layout != .unavailable && supportsEyes else {
+            if layout == .unavailable {
+                status = "Calibrazione non superata. Nuova calibrazione tra 4 secondi."
+                if let quality, quality.worstRegionHitRate < 0.60 {
+                    let names = ["Alto a sinistra", "Alto a destra", "Basso a sinistra", "Basso a destra", "Zona neutra"]
+                    let weakest = quality.weakestRegionIndex
+                    target = CalibrationQuality.targets[weakest]
+                    calibrationMessage = String(format: "%@ · %.0f%% di campioni riconosciuti",
+                                                names[weakest], quality.worstRegionHitRate * 100)
+                } else {
+                    calibrationMessage = precision + " • tieni lo sguardo fermo sul punto"
+                }
+            } else {
+                status = "Segnale degli occhi insufficiente. Nuova calibrazione tra 4 secondi."
+                calibrationMessage = "Guarda i punti muovendo solo gli occhi. Tieni la testa ferma, se puoi."
+            }
+            calibrationRetry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                self?.beginCalibration()
+            }
+            return
+        }
+        calibrating = false
+        page = "root"
+        readiness = .ready
+        dwell.reset()
+        isDwellLocked = dwell.locked
+        filter.reset()
+        recent = []
+        if let profile = activeCalibrationProfile {
+            CalibrationStore.save(SavedCalibration(calibration: calibration, baseline: baseline, layout: layout, precision: precision), for: profile)
+            stats.log("calibration_saved", ["layout": String(describing: layout), "val_rmse": round(calibration.error * 10000) / 10000])
+        }
+        let layoutName = preferences.permitsCompactLayout(quality: layout) ? "Layout compatto" : "Quattro regioni"
+        status = "\(layoutName) · \(precision)"
+    }
+
+    private static func trimmedMean(_ samples: [[Double]]) -> [Double] {
+        guard let dims = samples.first?.count, !samples.isEmpty else { return [] }
+        let trim = samples.count >= 5 ? samples.count / 5 : 0
+        return (0..<dims).map { d in
+            let sorted = samples.map { $0[d] }.sorted()
+            let slice = sorted.dropFirst(trim).dropLast(trim)
+            return slice.reduce(0, +) / Double(slice.count)
+        }
+    }
+}

@@ -1,0 +1,36 @@
+# Build products
+.build/
+dist/
+*.o
+*.swiftmodule
+*.swiftdoc
+
+# Runtime binaries: large, pinned to a specific MediaPipe release, downloadable.
+# The license and the download instructions are tracked; the binaries are not.
+/runtime/
+Sources/CMediaPipe/vendor/**/*.dylib
+Sources/CMediaPipe/vendor/**/*.task
+
+# Generated knowledge graph. Rebuildable with `graphify update .`, and it churns on
+# every edit; the report that matters is tracked as a document instead.
+graphify-out/
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Xcode project files generated from Package.swift
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+
+# Python caches from the bench scripts
+__pycache__/
+*.pyc
+.venv/
+
+# Local logs and exported test reports: machine specific, never part of the source.
+*.jsonl
+guided-test.csv

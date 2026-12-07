@@ -1,0 +1,131 @@
+{
+  "orientation": 1,
+  "fixations": [
+    {
+      "phase": "calibration",
+      "start": 6.008,
+      "end": 6.858,
+      "x": 0.027778,
+      "y": 0.05891
+    },
+    {
+      "phase": "calibration",
+      "start": 8.394,
+      "end": 9.244,
+      "x": 0.5,
+      "y": 0.05891
+    },
+    {
+      "phase": "calibration",
+      "start": 10.842,
+      "end": 11.692,
+      "x": 0.972222,
+      "y": 0.05891
+    },
+    {
+      "phase": "calibration",
+      "start": 14.239,
+      "end": 15.089,
+      "x": 0.027778,
+      "y": 0.499264
+    },
+    {
+      "phase": "calibration",
+      "start": 17.357,
+      "end": 18.207,
+      "x": 0.5,
+      "y": 0.499264
+    },
+    {
+      "phase": "calibration",
+      "start": 20.161,
+      "end": 21.011,
+      "x": 0.972222,
+      "y": 0.499264
+    },
+    {
+      "phase": "calibration",
+      "start": 23.309,
+      "end": 24.159,
+      "x": 0.027778,
+      "y": 0.94109
+    },
+    {
+      "phase": "calibration",
+      "start": 25.659,
+      "end": 26.509,
+      "x": 0.5,
+      "y": 0.94109
+    },
+    {
+      "phase": "calibration",
+      "start": 28.124,
+      "end": 28.974,
+      "x": 0.972222,
+      "y": 0.94109
+    },
+    {
+      "phase": "validation",
+      "start": 29.35,
+      "end": 31.2,
+      "x": 0.027778,
+      "y": 0.05891
+    },
+    {
+      "phase": "validation",
+      "start": 32.36,
+      "end": 34.2,
+      "x": 0.5,
+      "y": 0.05891
+    },
+    {
+      "phase": "validation",
+      "start": 35.37,
+      "end": 37.2,
+      "x": 0.972222,
+      "y": 0.05891
+    },
+    {
+      "phase": "validation",
+      "start": 38.36,
+      "end": 40.16,
+      "x": 0.027778,
+      "y": 0.499264
+    },
+    {
+      "phase": "validation",
+      "start": 41.37,
+      "end": 43.2,
+      "x": 0.5,
+      "y": 0.499264
+    },
+    {
+      "phase": "validation",
+      "start": 44.36,
+      "end": 46.2,
+      "x": 0.972222,
+      "y": 0.499264
+    },
+    {
+      "phase": "validation",
+      "start": 47.36,
+      "end": 49.18,
+      "x": 0.027778,
+      "y": 0.94109
+    },
+    {
+      "phase": "validation",
+      "start": 50.36,
+      "end": 52.08,
+      "x": 0.5,
+      "y": 0.94109
+    },
+    {
+      "phase": "validation",
+      "start": 53.41,
+      "end": 54.863,
+      "x": 0.972222,
+      "y": 0.94109
+    }
+  ]
+}

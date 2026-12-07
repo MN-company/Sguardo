@@ -1,0 +1,56 @@
+PASS: calibration fit
+PASS: independent affine target
+PASS: reject NaN
+PASS: reject dimension mismatch
+PASS: reject empty calibration
+PASS: startup requires neutral release
+PASS: one activation without repeat
+PASS: uncertain gap cannot unlock next page
+PASS: neutral release enables next activation
+PASS: dropout reset requires neutral again
+PASS: dwell in progress before a camera stall
+PASS: missing frames cannot complete dwell before the UI watchdog fires
+PASS: uncertain frames do not count toward activation
+PASS: clear fixation resumes after a brief flicker
+PASS: symmetric ambiguity
+PASS: confident interior
+PASS: probabilistic T9 decoding
+PASS: local contextual ranking
+PASS: local semantic association
+PASS: filter reduces alternating jitter
+PASS: filter does not claim bias correction
+PASS: two stable anchors recover a known translation
+PASS: inconsistent second anchor rejects correction
+PASS: unstable fixation rejects correction
+PASS: large offset requires full calibration
+PASS: stable accuracy permits compact layout
+PASS: compact layout requires direct verification of every small key
+PASS: accurate large keys cannot hide an unreachable small key
+PASS: one weak corner overrides good global RMSE
+PASS: unstable neutral fixation prevents selection even with perfect averages
+PASS: missing validation point cannot unlock keyboard
+PASS: no invented completion for incompatible groups
+PASS: invalid probability shape does not crash decoder
+PASS: context handles punctuation and uppercase
+PASS: tracking diagnostics separate rate, rejected pose and late frames
+PASS: tracking diagnostics report usable share and median delay
+PASS: latency p95 exposes a delayed frame hidden by the median
+PASS: stalled stream does not present stale FPS as live
+PASS: held-out eye signal passes the eye control gate
+PASS: good combined RMSE from head motion alone does not unlock eye control
+PASS: slower mode adds dwell without changing uncertainty handling
+PASS: layout override can only make keys larger
+PASS: differential ridge fits 11-feature calibration
+PASS: differential ridge preserves small-amplitude eye signal under head shift
+PASS: expanded local lexicon has no duplicates
+PASS: expanded semantic association ranks dormire after sonno
+PASS: System 1 separates steady centered fixations from fast/uncertain gaze
+PASS: System 1 requires longer neutral dwell during fast upward saccades
+PASS: empty context surfaces quick-start AAC words
+PASS: isolated frame cannot jump cursor
+PASS: consistent move reacquires a new fixation in seven frames
+PASS: small global RMSE cannot hide a missed large key
+PASS: samples inside a key corner still need enough probability to select it
+PASS: second frame cannot jump cursor while the filter warms up
+PASS: out-of-order sample cannot reset the filter
+55 checks passed; no webcam or external app used

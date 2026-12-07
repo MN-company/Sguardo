@@ -1,0 +1,5 @@
+scenario,raw_rmse,filtered_rmse,correct_region_rate
+jitter,0.083725,0.040448,1.0000
+bias,0.123214,0.120557,1.0000
+drift,0.119347,0.114525,1.0000
+combined,0.178062,0.160897,0.9389

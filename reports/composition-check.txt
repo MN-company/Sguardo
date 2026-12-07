@@ -1,0 +1,2 @@
+PASS: gruppi T9, spazio protetto, conferma parola, annulla, lettere consecutive, maiuscole e minuscole, pausa e inserimento bloccato in demo, conservazione della bozza dopo perdita del segnale layout compatto e reset in secondo piano e recupero dei gruppi dopo il fallback letterale e regolazione dei tasti grandi
+PASS: synthetic gaze completes calibration, selects the layout, composes ciao, gates dropout/pose and recovers a known drift; external insertion requires explicit destination; head-only calibration stays disabled; saved calibration is rechecked

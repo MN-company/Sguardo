@@ -1,0 +1,4 @@
+face_origin_3d: [1, 3]
+head_vector: [1, 3]
+image: [1, 128, 512, 3]
+32 synthetic inputs; maximum output difference 0.00000000

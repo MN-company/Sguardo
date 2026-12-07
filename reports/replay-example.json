@@ -1,0 +1,103 @@
+{
+  "orientation": 1,
+  "fixations": [
+    {
+      "phase": "calibration",
+      "start": 0.0,
+      "end": 0.5,
+      "x": 0.15,
+      "y": 0.2
+    },
+    {
+      "phase": "calibration",
+      "start": 0.5,
+      "end": 1.0,
+      "x": 0.5,
+      "y": 0.2
+    },
+    {
+      "phase": "calibration",
+      "start": 1.0,
+      "end": 1.5,
+      "x": 0.85,
+      "y": 0.2
+    },
+    {
+      "phase": "calibration",
+      "start": 1.5,
+      "end": 2.0,
+      "x": 0.15,
+      "y": 0.5
+    },
+    {
+      "phase": "calibration",
+      "start": 2.0,
+      "end": 2.5,
+      "x": 0.5,
+      "y": 0.5
+    },
+    {
+      "phase": "calibration",
+      "start": 2.5,
+      "end": 3.0,
+      "x": 0.85,
+      "y": 0.5
+    },
+    {
+      "phase": "calibration",
+      "start": 3.0,
+      "end": 3.5,
+      "x": 0.15,
+      "y": 0.8
+    },
+    {
+      "phase": "calibration",
+      "start": 3.5,
+      "end": 4.0,
+      "x": 0.5,
+      "y": 0.8
+    },
+    {
+      "phase": "calibration",
+      "start": 4.0,
+      "end": 4.5,
+      "x": 0.85,
+      "y": 0.8
+    },
+    {
+      "phase": "validation",
+      "start": 4.5,
+      "end": 5.0,
+      "x": 0.175,
+      "y": 0.47
+    },
+    {
+      "phase": "validation",
+      "start": 5.0,
+      "end": 5.5,
+      "x": 0.825,
+      "y": 0.47
+    },
+    {
+      "phase": "validation",
+      "start": 5.5,
+      "end": 6.0,
+      "x": 0.175,
+      "y": 0.87
+    },
+    {
+      "phase": "validation",
+      "start": 6.0,
+      "end": 6.5,
+      "x": 0.825,
+      "y": 0.87
+    },
+    {
+      "phase": "validation",
+      "start": 6.5,
+      "end": 7.0,
+      "x": 0.5,
+      "y": 0.23
+    }
+  ]
+}

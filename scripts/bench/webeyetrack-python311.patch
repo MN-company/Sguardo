@@ -1,0 +1,64 @@
+diff --git a/python/webeyetrack/data_protocols.py b/python/webeyetrack/data_protocols.py
+index fbcb28a..5afda60 100644
+--- a/python/webeyetrack/data_protocols.py
++++ b/python/webeyetrack/data_protocols.py
+@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
+ from enum import Enum
+ import numpy as np
+ import pathlib
+-import mediapipe.python as mp
++import mediapipe as mp
+ 
+ @dataclass
+ class Annotations:
+@@ -128,7 +128,7 @@ class GazeResult:
+     gaze_state: Literal['open', 'closed'] = 'open'
+ 
+     # PoG (normalized screen coordinates)
+-    norm_pog: np.ndarray = np.array([0.5, 0.5])
++    norm_pog: np.ndarray = field(default_factory=lambda: np.array([0.5, 0.5]))
+ 
+     # Meta data
+     durations: dict[str, float] = field(default_factory=dict) # seconds
+diff --git a/python/webeyetrack/webeyetrack.py b/python/webeyetrack/webeyetrack.py
+index ed742fb..0098e32 100644
+--- a/python/webeyetrack/webeyetrack.py
++++ b/python/webeyetrack/webeyetrack.py
+@@ -1,7 +1,7 @@
+ import time
+ import pathlib
+ from typing import Union, Any, Tuple, Optional, List, Literal
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ import random
+ 
+ import tensorflow as tf
+@@ -171,8 +171,8 @@ class WebEyeTrackConfig():
+     screen_cm_dimensions: Tuple[float, float] = (53.1, 29.8)
+     verbose: bool = False
+     affine_matrix: Optional[np.ndarray] = None
+-    kalman_config: KalmanFilterConfig = KalmanFilterConfig()
+-    calib_config: CalibConfig = CalibConfig()
++    kalman_config: KalmanFilterConfig = field(default_factory=KalmanFilterConfig)
++    calib_config: CalibConfig = field(default_factory=CalibConfig)
+ 
+ class WebEyeTrack():
+ 
+@@ -184,7 +184,7 @@ class WebEyeTrack():
+         self.config = config
+ 
+         # Setup MediaPipe Face Facial Landmark model
+-        base_options = python.BaseOptions(model_asset_path=config.mediapipe_flm_model_fp)
++        base_options = python.BaseOptions(model_asset_path=str(config.mediapipe_flm_model_fp))
+         options = vision.FaceLandmarkerOptions(base_options=base_options,
+                                             output_face_blendshapes=True,
+                                             output_facial_transformation_matrixes=True,
+@@ -286,7 +286,7 @@ class WebEyeTrack():
+             return False, (None, None, detection_results)
+         
+         # Extract information fro the results
+-        face_landmarks = np.array([[lm.x, lm.y, lm.z, lm.visibility, lm.presence] for lm in face_landmarks_proto])
++        face_landmarks = np.array([[lm.x, lm.y, lm.z, lm.visibility or 0.0, lm.presence or 0.0] for lm in face_landmarks_proto])
+         face_rt = detection_results.facial_transformation_matrixes[0]
+         return True, (face_landmarks, face_rt, detection_results)
+ 

@@ -1,0 +1,33 @@
+2026-12-06 21:03:30.585 gaze-replay[78424:1775640] FBBA: creating VNFaceBBoxAligner from VNFaceDetectorRevision2: VNFaceDetectorRevision2
+phase,start_s,end_s,target_x,target_y,frames,valid
+calibration,14.026,14.876,0.027778,0.05891,16,16
+calibration,15.779,16.629,0.5,0.05891,16,16
+calibration,17.732,18.582,0.972222,0.05891,15,15
+calibration,20.581,21.431,0.027778,0.499264,16,16
+calibration,23.105,23.955,0.5,0.499264,15,15
+calibration,26.049,26.899,0.972222,0.499264,17,17
+calibration,29.47,30.32,0.027778,0.94109,15,15
+calibration,31.301,32.151,0.5,0.94109,16,16
+calibration,34.691,35.541,0.972222,0.94109,16,15
+validation,35.93,37.77,0.027778,0.05891,36,36
+validation,38.92,40.77,0.5,0.05891,40,40
+validation,41.93,43.76,0.972222,0.05891,31,31
+validation,44.92,46.76,0.027778,0.499264,36,36
+validation,47.92,49.77,0.5,0.499264,37,37
+validation,50.94,52.71,0.972222,0.499264,32,32
+validation,54.08,55.76,0.027778,0.94109,31,31
+validation,56.92,58.76,0.5,0.94109,35,35
+validation,59.94,61.4,0.972222,0.94109,28,28
+Vision processing median 5.9 ms; p95 6.9 ms
+Independent validation (9 points, normalized coordinates)
+signal,rmse,max_error
+combined,0.3609,0.4718
+eyes,0.3611,0.4756
+pose,0.5273,0.6501
+Eye evidence gate: insufficient
+Exploratory ridge sweep on the same validation split (not a selection or an app setting)
+ridge,combined_rmse,eyes_rmse,pose_rmse
+0.02000,0.3609,0.3611,0.5273
+0.00200,0.2570,0.2587,0.5260
+0.00020,0.2447,0.2212,0.6021
+0.00002,0.5603,0.2264,1.2493

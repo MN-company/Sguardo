@@ -1,0 +1,20 @@
+phase,frames,valid
+calibration,26,26
+calibration,25,25
+calibration,26,21
+calibration,25,25
+calibration,25,25
+calibration,25,25
+calibration,25,0
+calibration,25,18
+calibration,26,21
+validation,56,56
+validation,56,56
+validation,55,55
+validation,55,55
+validation,56,56
+validation,53,53
+validation,50,0
+validation,55,0
+validation,43,39
+At least 12 valid frames per interval required

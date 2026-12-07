@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Entitlements for a locally installed, hardened-runtime build.
+
+  - camera: the app reads the built-in webcam; with the hardened runtime this is
+    required, not optional.
+  - disable-library-validation: the experimental MediaPipe runtime is a third-party
+    dylib signed ad hoc. Without this the hardened runtime refuses the dlopen. It
+    widens what the app can load, so it is only appropriate for a build the user
+    installs themselves; a notarized distribution should sign the dylib with the same
+    Team and drop it.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>

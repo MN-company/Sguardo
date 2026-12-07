@@ -1,0 +1,33 @@
+Tracker: native MediaPipe iris
+phase,start_s,end_s,target_x,target_y,frames,valid
+calibration,6.008,6.858,0.027778,0.05891,25,25
+calibration,8.394,9.244,0.5,0.05891,26,26
+calibration,10.842,11.692,0.972222,0.05891,25,23
+calibration,14.239,15.089,0.027778,0.499264,25,25
+calibration,17.357,18.207,0.5,0.499264,26,25
+calibration,20.161,21.011,0.972222,0.499264,26,26
+calibration,23.309,24.159,0.027778,0.94109,25,25
+calibration,25.659,26.509,0.5,0.94109,26,22
+calibration,28.124,28.974,0.972222,0.94109,26,25
+validation,29.35,31.2,0.027778,0.05891,55,55
+validation,32.36,34.2,0.5,0.05891,55,51
+validation,35.37,37.2,0.972222,0.05891,54,54
+validation,38.36,40.16,0.027778,0.499264,54,54
+validation,41.37,43.2,0.5,0.499264,54,54
+validation,44.36,46.2,0.972222,0.499264,55,55
+validation,47.36,49.18,0.027778,0.94109,55,55
+validation,50.36,52.08,0.5,0.94109,52,51
+validation,53.41,54.863,0.972222,0.94109,39,39
+Tracker processing median 8.1 ms; p95 9.9 ms
+Independent validation (9 points, normalized coordinates)
+signal,rmse,max_error
+combined,0.1739,0.2346
+eyes,0.1722,0.2337
+pose,0.5249,0.6495
+Eye evidence gate: passed
+Exploratory pose penalty sweep; confirm on a separate recording
+pose_penalty,combined_rmse,combined_max_error,eye_evidence
+0.025,0.1758,0.2356,passed
+0.050,0.1739,0.2346,passed
+0.075,0.1733,0.2342,passed
+0.100,0.1730,0.2341,passed

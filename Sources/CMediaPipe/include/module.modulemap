@@ -1,0 +1,4 @@
+module CMediaPipe {
+    header "SGIris.h"
+    export *
+}
