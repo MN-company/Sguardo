@@ -23,6 +23,7 @@ extension Model {
         retriedValidationRegion = nil
         retriedFitPoint = nil
         rows = []
+        rowWeights = []
         validationFixations = []
         validationFeatures = []
         index = 0
@@ -129,6 +130,9 @@ extension Model {
               collected.count >= CalibrationQuality.samplesPerPoint else { return }
         calibrationProgress = 0
         let mean = Self.trimmedMean(collected.map(\.features))
+        // Spread of this point's own samples: the basis for how much to trust it.
+        let spread = Self.sampleSpread(collected)
+        let weight = CalibrationQuality.collectionWeight(sampleSpread: spread)
         let retryingValidation = validation && index == targets.count
         let retryingFit = !validation && index == targets.count
         let retryingRegion = retryingValidation ? retriedValidationRegion : nil
@@ -147,9 +151,11 @@ extension Model {
             }
         } else if retryingFit, let outlier = retriedFitPoint, rows.indices.contains(outlier) {
             rows[outlier] = (mean, target)
+            rowWeights[outlier] = weight
             stats.log("calibration_outlier_replaced", ["index": outlier])
         } else {
             rows.append((mean, target))
+            rowWeights.append(weight)
         }
         collected = []
         stageStart = nil
@@ -179,7 +185,8 @@ extension Model {
     @discardableResult
     private func refitCalibration() -> Bool {
         let penalties = FeatureLayout.penalties()
-        guard calibration.fitRobust(rows, penaltyShape: penalties) else {
+        guard calibration.fitRobust(rows, penaltyShape: penalties,
+                                     collectionWeights: rowWeights) else {
             status = "Calibrazione fallita"
             beginCalibration()
             return true
@@ -343,6 +350,19 @@ extension Model {
         let layoutName = preferences.permitsCompactLayout(quality: layout) ? "Layout compatto" : "Quattro regioni"
         status = "\(layoutName) · \(precision)"
     }
+
+    /// Mean distance of each sample from the point's own mean: how settled the eye was.
+    static func sampleSpread(_ observations: [Observation]) -> Double {
+        guard let dims = observations.first?.features.count, observations.count > 2 else { return 0 }
+        let count = Double(observations.count)
+        let centre = (0..<dims).map { d in observations.map { $0.features[d] }.reduce(0, +) / count }
+        let squared = observations.reduce(0.0) { total, o in
+            total + (0..<dimSafely(dims)).reduce(0.0) { $0 + pow(o.features[$1] - centre[$1], 2) }
+        }
+        return sqrt(squared / count)
+    }
+
+    private static func dimSafely(_ n: Int) -> Int { n }
 
     private static func trimmedMean(_ samples: [[Double]]) -> [Double] {
         guard let dims = samples.first?.count, !samples.isEmpty else { return [] }

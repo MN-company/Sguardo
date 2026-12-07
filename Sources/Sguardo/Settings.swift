@@ -14,6 +14,7 @@ enum SguardoSettings {
     static let sentenceAssist = "setting.sentenceAssist"
     static let acceptMultipleFaces = "setting.acceptMultipleFaces"
     static let eyeRefinement = "setting.eyeRefinement"
+    static let whiteCalibration = "setting.whiteCalibration"
     static let showTracking = "setting.showTracking"
 
     static func registerDefaults() {
@@ -26,6 +27,7 @@ enum SguardoSettings {
             sentenceAssist: true,
             acceptMultipleFaces: false,
             eyeRefinement: true,
+            whiteCalibration: true,
             showTracking: false
         ])
     }
@@ -44,6 +46,7 @@ struct SettingsView: View {
     @AppStorage(SguardoSettings.sentenceAssist) private var sentenceAssist = true
     @AppStorage(SguardoSettings.acceptMultipleFaces) private var acceptMultipleFaces = false
     @AppStorage(SguardoSettings.eyeRefinement) private var eyeRefinement = true
+    @AppStorage(SguardoSettings.whiteCalibration) private var whiteCalibration = true
     @AppStorage(SguardoSettings.showTracking) private var showTracking = false
     @AppStorage(Camera.irisPreferenceKey) private var preferIris = false
 
@@ -132,6 +135,10 @@ struct SettingsView: View {
                     }
                 }
                 Text("Se il promemoria di sistema non appare: in Accessibilità premi +, scegli \(Bundle.main.bundleURL.lastPathComponent) da \(Bundle.main.bundleURL.deletingLastPathComponent().path) e riavvia Sguardo. Il percorso dell'app resta fisso proprio perché macOS ricordi il permesso.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Calibra su sfondo bianco", isOn: $whiteCalibration)
+                    .onChange(of: whiteCalibration) { _, _ in model.refreshSettings() }
+                Text("Il bianco illumina il volto come un pannello luce: più segnale per i landmark. In cambio la pupilla si restringe, quindi l'occhio ha meno dettaglio. Confronta le due prove guidate per decidere quale conviene a te.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("Prova guidata") { model.beginGuidedTest() }

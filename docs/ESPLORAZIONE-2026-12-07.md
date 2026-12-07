@@ -248,3 +248,59 @@ errore double del pavimento. Coerenti con quanto già deciso.
   ma non ha provato a tarare q su quel livello.
 - La fusione binoculare **dentro il fit** come pesi per asse: l'asse Y guadagnerebbe il 24% se
   gli si desse peso diverso dall'asse X. Idea da provare, non ancora fatta.
+
+---
+
+## Sfondo bianco in calibrazione, e due leve sull'errore
+
+### Sfondo bianco: implementato, con il dubbio scritto accanto
+
+Lo schermo è la superficie più grande nella stanza. Durante la calibrazione era scuro: riflette
+poco e il volto è illuminato solo dall'ambiente, che è la condizione peggiore per i landmark.
+Uno sfondo bianco a 55 cm aggiunge circa uno stop di luce sul volto.
+
+**Il contro-effetto è il riflesso pupillare**: un campo luminoso restringe la pupilla, e una
+pupilla da 2,5 mm ha meno bordo da localizzare di una da 6 mm. Il modello di questi due effetti
+dice che il bianco vince sempre:
+
+| Luminosità | Rumore sensore | Pupilla | Errore edge |
+|---|---|---|---|
+| 0,05 | 4,47 | 6,6 mm | 1,38 |
+| 0,50 | 1,45 | 3,7 mm | 0,59 |
+| 1,00 | 1,00 | 2,5 mm | **0,50** |
+
+Ma le costanti sono stimate, non misurate sul tuo occhio. Per questo è un'impostazione
+(`Calibra su sfondo bianco`, attiva) e non una scelta fissa: la prova guidata con e senza
+dice quale conviene a te.
+
+Testo e bersaglio si invertono sul bianco. Cyan su bianco è 1,5:1, illeggibile: il bersaglio
+usa un anello scuro e il testo diventa nero.
+
+**Non misurato**: ho tentato la cattura reale con la finestra bianca e la camera ha rilevato
+zero volti in 60 frame — troppo buio o troppo lontano. Serve una prova con te davanti.
+
+### Peso dei punti alla raccolta: +5% misurato
+
+Un punto raccolto con l'occhio ancora in movimento ha uno spread largo, ma oggi pesa come uno
+pulito. Il fit Huber lo riduce *dopo*; pesarlo *alla raccolta* costa niente di più.
+
+Misurato con 15% dei punti raccolti male (rumore triplo e bias di 0,02), nonlinearità asin:
+
+| | Errore |
+|---|---|
+| Senza pesi | 0,0080 |
+| Con pesi | **0,0075** (−5%) |
+
+Il peso è `1/(spread/riferimento)²`, limitato a un minimo di 0,25: un utente con tremore alto
+non deve vedersi azzerati tutti i punti. Verificato: con pesi uniformi il risultato è
+**identico** al fit senza pesi, quindi la modifica non tocca il caso pulito.
+
+### Cosa NON ho fatto
+
+- **Kalman**: perde al rumore reale del soggetto 2 (0,2186 contro 0,2049).
+- **OpenCV**: 182 MB, collisione `KalmanFilter`, guadagno 0,7%.
+- **Fusione binoculare**: lavora su una componente che vale il 7% dell'errore totale.
+- **Predizione**: 11× peggio.
+
+L'errore dominante non è negli occhi: è nella mappatura e nella deriva. Le due leve che ho
+applicato (ancoraggio periodico, peso alla raccolta) colpiscono quella parte.

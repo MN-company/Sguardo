@@ -72,6 +72,8 @@ struct Tile: Identifiable {
     /// Magnetic pull strength while enabled; `0` disables the snap entirely.
     @Published private(set) var snapPull = 0.82
     @Published private(set) var snapEnabled = true
+    /// White calibration background. See the comment on `boardBackground` in App.swift.
+    @Published private(set) var calibrationUsesWhiteBackground = true
     /// Whether the keyboard spends a tile on sentence prediction.
     @Published private(set) var sentenceAssistEnabled = true
     /// Region last captured by the magnet; used by diagnostics.
@@ -168,6 +170,7 @@ struct Tile: Identifiable {
         snapEnabled = defaults.bool(forKey: SguardoSettings.snapEnabled)
         snapPull = min(1, max(0.2, defaults.double(forKey: SguardoSettings.snapPull)))
         sentenceAssistEnabled = defaults.bool(forKey: SguardoSettings.sentenceAssist)
+        calibrationUsesWhiteBackground = defaults.bool(forKey: SguardoSettings.whiteCalibration)
         magnet = MagneticSnap(pull: snapEnabled ? snapPull : 0)
         preferences.comfort = defaults.bool(forKey: SguardoSettings.comfort)
         preferences.longerDwell = defaults.bool(forKey: SguardoSettings.longerDwell)
@@ -239,6 +242,8 @@ struct Tile: Identifiable {
     var validationFeatures: [([Double], Point)] = []
     var layout: CalibrationQuality.Layout = .spacious
     var baseline = [Double]()
+    /// Per-point trust from collection spread; feeds the robust fit.
+    var rowWeights = [Double]()
     var calibrationRetry: Task<Void, Never>?
     var compactVerificationDeadline: Double?
     var recheckingSavedCalibration = false
@@ -411,6 +416,7 @@ struct Tile: Identifiable {
         snapPull = min(1, max(0.2, defaults.double(forKey: SguardoSettings.snapPull)))
         magnet = MagneticSnap(pull: snapEnabled ? snapPull : 0)
         sentenceAssistEnabled = defaults.bool(forKey: SguardoSettings.sentenceAssist)
+        calibrationUsesWhiteBackground = defaults.bool(forKey: SguardoSettings.whiteCalibration)
         preferences.comfort = defaults.bool(forKey: SguardoSettings.comfort)
         preferences.longerDwell = defaults.bool(forKey: SguardoSettings.longerDwell)
         preferences.preferLargeTargets = defaults.bool(forKey: SguardoSettings.largeTargets)

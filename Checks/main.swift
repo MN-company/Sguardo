@@ -1159,4 +1159,90 @@ let corrected = DriftSchedule.correctedOffset(current: Point(0, 0), measured: me
 check(abs(corrected.x - 0.05) < 1e-9 && abs(corrected.y + 0.02) < 1e-9,
       "the correction reaches the measured offset in one anchor")
 
-print("\(checks) checks passed; drift schedule, guided targets, calibration and tracking included")
+
+// MARK: - Collection weighting (5% measured gain, and the guard rails)
+
+// A clean point weighs 1; a wide-spread one is discounted but never discarded.
+check(CalibrationQuality.collectionWeight(sampleSpread: 0.006) == 1,
+      "a settled point is fully trusted")
+let wide = CalibrationQuality.collectionWeight(sampleSpread: 0.036)
+check(wide < 0.5 && wide >= 0.25,
+      "a point collected while moving is discounted (\(wide))")
+check(CalibrationQuality.collectionWeight(sampleSpread: 0.20) == 0.25,
+      "the discount has a floor so a high-tremor user is not silenced")
+check(CalibrationQuality.collectionWeight(sampleSpread: .nan) == 1,
+      "a non-finite spread is neutral, not a reason to discard")
+check(CalibrationQuality.collectionWeight(sampleSpread: -1) == 1,
+      "a negative spread is treated as clean rather than crashing")
+
+// The fit must honour the weights and fall back cleanly when they are absent or the wrong size.
+let weightRows: [([Double], Point)] = CalibrationQuality.calibrationGrid.enumerated().map { index, target in
+    let jitter = Double(index % 3) * 0.0004
+    return ([1, (target.x - 0.5) * 0.7 + jitter, (target.y - 0.5) * 0.6, 0, 0, 0, 0, 0, 0, 0, 0], target)
+}
+var unweighted = Calibration()
+check(unweighted.fitRobust(weightRows), "fit works without collection weights")
+var weightedFit = Calibration()
+let allOnes = Array(repeating: 1.0, count: weightRows.count)
+check(weightedFit.fitRobust(weightRows, collectionWeights: allOnes),
+      "fit works with uniform collection weights")
+var mismatched = Calibration()
+check(!mismatched.fitRobust(weightRows, collectionWeights: [1, 1, 1]),
+      "a weight array of the wrong length is refused, not silently ignored")
+
+// With identical weights the result must be identical to the unweighted fit: the weighting
+// must change nothing when there is nothing to weight.
+let sameX = zip(unweighted.wx, weightedFit.wx).allSatisfy { abs($0 - $1) < 1e-9 }
+check(sameX, "uniform weights reproduce the unweighted coefficients exactly")
+
+
+// Does weighting actually help when some points are collected badly? Reproduce the bench in
+// the test suite, so a regression in the weighting shows up here and not only in /tmp.
+var ws: UInt64 = 4242
+func wg() -> Double {
+    ws = ws &* 6364136223846793005 &+ 1442695040888963407
+    return Double(ws >> 11) / Double(UInt64.max >> 11)
+}
+func wgauss() -> Double { sqrt(-2 * log(max(1e-12, wg()))) * cos(2 * Double.pi * wg()) }
+
+func contaminatedFit(weighted: Bool) -> Double {
+    var rows: [([Double], Point)] = []
+    var weights: [Double] = []
+    for index in 0..<50 {
+        let tx = 0.15 + 0.70 * Double(index % 7) / 6
+        let ty = 0.20 + 0.64 * Double(index / 7) / 7
+        let bad = wg() < 0.15
+        let perSample = bad ? 0.090 : 0.035
+        let obsX = tx + wgauss() * perSample / sqrt(30) + (bad ? wgauss() * 0.020 : 0)
+        let obsY = ty + wgauss() * perSample / sqrt(30) + (bad ? wgauss() * 0.020 : 0)
+        let angleX = asin(max(-0.95, min(0.95, (tx - 0.5) / 0.55)))
+        let angleY = asin(max(-0.95, min(0.95, (ty - 0.5) / 0.50)))
+        // The feature the model sees is the true eye angle; the target is the noisy screen point.
+        rows.append(([1, angleX / 2, angleY / 2, angleX / 2, angleY / 2, 0, 0, 0, 0, 0, 0],
+                     Point(obsX, obsY)))
+        weights.append(weighted ? CalibrationQuality.collectionWeight(sampleSpread: perSample / sqrt(30)) : 1)
+    }
+    var model = Calibration()
+    guard model.fitRobust(rows, collectionWeights: weighted ? weights : nil) else { return .nan }
+    var error = 0.0
+    for _ in 0..<200 {
+        let tx = 0.15 + 0.70 * wg(), ty = 0.20 + 0.64 * wg()
+        let ax = asin(max(-0.95, min(0.95, (tx - 0.5) / 0.55)))
+        let ay = asin(max(-0.95, min(0.95, (ty - 0.5) / 0.50)))
+        let f: [Double] = [1, ax / 2, ay / 2, ax / 2, ay / 2, 0, 0, 0, 0, 0, 0]
+        let p = model.predict(f)!
+        error += pow(p.x - tx, 2) + pow(p.y - ty, 2)
+    }
+    return sqrt(error / 200)
+}
+
+var plainSum = 0.0, weightSum = 0.0
+for _ in 0..<20 {
+    plainSum += contaminatedFit(weighted: false)
+    weightSum += contaminatedFit(weighted: true)
+}
+let plainErr = plainSum / 20, weightErr = weightSum / 20
+check(weightErr <= plainErr * 1.02,
+      String(format: "weighting never makes a contaminated fit worse (%.4f vs %.4f)", weightErr, plainErr))
+
+print("\(checks) checks passed; weighted fit, collection weights, drift and tracking included")

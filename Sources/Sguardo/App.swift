@@ -165,17 +165,37 @@ struct Board: View {
         }
     }
 
+    /// Board background. White while calibrating when the option is on, dark otherwise.
+    private var boardBackground: Color {
+        if model.calibrating && model.calibrationUsesWhiteBackground {
+            return Color(white: 0.97)
+        }
+        return Color(red: 0.035, green: 0.06, blue: 0.09)
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                Color(red: 0.035, green: 0.06, blue: 0.09)
+                // Calibration runs on white.
+                //
+                // The screen is the largest light source in the room, and during calibration it
+                // is otherwise a dark surface reflecting nothing: the face is lit only by
+                // ambient light, which is the noisiest condition for landmark detection. A
+                // white screen puts roughly a stop of extra illumination on the face at 55 cm.
+                //
+                // The counter-effect is the pupil light reflex: a bright field constricts the
+                // pupil, and a 2.5 mm pupil has less edge to localise than a 6 mm one. The
+                // trade-off is unresolved without a live measurement, so the colour is a
+                // setting and defaults to white because the illumination gain is certain while
+                // the pupil loss depends on the person.
+                boardBackground
                 if model.calibrating {
                     calibrationLayer(in: geo.size)
                 } else {
                     keyboardLayer(in: geo.size)
                 }
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(model.calibrating && model.calibrationUsesWhiteBackground ? Color.black : Color.white)
             .clipped()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -203,18 +223,25 @@ struct Board: View {
 
     @ViewBuilder
     private func calibrationLayer(in size: CGSize) -> some View {
+        // On the white background the text has to invert, or it disappears. The target keeps
+        // its cyan but a dark outline: cyan on white is 1.5:1, unusable alone.
+        let onWhite = model.calibrationUsesWhiteBackground
         VStack(alignment: .leading, spacing: 6) {
             Text(model.guidedActive ? "Sguardo / prova guidata" :
                  (model.motionActive ? "Sguardo / verifica movimento" : "Sguardo / calibrazione locale"))
                 .font(.headline)
+                .foregroundStyle(onWhite ? Color.black : Color.white)
             Text(model.calibrationMessage).font(.title3).lineLimit(2)
+                .foregroundStyle(onWhite ? Color.black : Color.white)
             Text(model.foreground ? model.status
                  : "Torna a Sguardo per riprendere la calibrazione.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption)
+                .foregroundStyle(onWhite ? Color(white: 0.25) : Color.secondary)
                 .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
             Text("Esc annulla la calibrazione")
-                .font(.caption).foregroundStyle(.tertiary)
+                .font(.caption)
+                .foregroundStyle(onWhite ? Color(white: 0.45) : Color(white: 0.6))
             if model.showDiagnostics && model.foreground {
                 Text(model.diagnosticsLabel).font(.caption).monospacedDigit()
             }
@@ -244,7 +271,8 @@ struct Board: View {
 
     private var calibrationTarget: some View {
         Circle()
-            .stroke(.cyan.opacity(0.2), lineWidth: 14)
+            .stroke(model.calibrationUsesWhiteBackground ? Color.black.opacity(0.12) : .cyan.opacity(0.2),
+                    lineWidth: 14)
             .frame(width: 58, height: 58)
             .overlay(
                 Circle()
