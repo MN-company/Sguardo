@@ -187,6 +187,8 @@ struct Tile: Identifiable {
 
     // Guided test state; see GuidedFlow.swift.
     @Published var guidedActive = false
+    /// True when the drift check is due and should be offered on the System page.
+    @Published var driftAnchorDue = false
     @Published var guidedReport: GuidedTest.Report?
     @Published var guidedTarget = Point(0.5, 0.5)
     var guidedPhaseIndex = 0
@@ -198,6 +200,8 @@ struct Tile: Identifiable {
     var guidedWritingStart: Double?
     var guidedWritingCharsAtStart = 0
     var guidedActions = 0
+    /// Periodic drift anchoring: decides when to offer the two-point check.
+    var driftSchedule = DriftSchedule()
     var guidedLastCountedActivation: String?
     /// Private storage and bookkeeping for the contextual completion.
     var contextReadingStorage: String?
@@ -313,6 +317,7 @@ struct Tile: Identifiable {
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - self.lastSample > 0.3 { self.handleTrackingGap(now: now) }
                 self.checkCompactVerificationDeadline(now: now)
+                self.offerDriftAnchorIfDue(now: now)
                 self.refreshDiagnostics(now: now)
             }
         }

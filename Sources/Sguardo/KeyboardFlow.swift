@@ -92,7 +92,9 @@ extension Model {
             // place, and muscle memory should not be rewritten by a hardware fault.
             return [
                 tile(0, "Pausa"),
-                tile(1, "Calibrazione", "Controlla deriva o ricalibra"),
+                driftAnchorDue
+                    ? tile(1, "Verifica deriva", "Cinquanta secondi di precisione: due punti")
+                    : tile(1, "Calibrazione", "Controlla deriva o ricalibra"),
                 showRetryTile
                     ? tile(2, "Riprova webcam", "La webcam non risponde: riprova ora")
                     : tile(2, "Destinazione", "\(insertion.target?.localizedName ?? "Non scelta") · inserimento"),
@@ -320,7 +322,9 @@ extension Model {
             page = "root"
         case "system":
             if i == 0 { isPaused = true; clearSelectionAnchor() }
-            if i == 1 { page = "calibration" }
+            if i == 1 {
+                if driftAnchorDue { beginScheduledDriftCheck() } else { page = "calibration" }
+            }
             if i == 2 {
                 if showRetryTile {
                     showRetryTile = false

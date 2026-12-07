@@ -169,3 +169,82 @@ Costo: mezza giornata. È la feature con il miglior rapporto valore/rischio dopo
 4. **Ripulire la barra superiore** (1 h)
 5. **Dettatura affiancata** (1 giorno) — solo dopo la prova guidata
 6. **Blink** (2 giorni) — solo con i dati reali dei falsi positivi
+---
+
+## Verifica indipendente della ricerca sulla fusione dei segnali
+
+Un subagente ha proposto dieci tecniche. Le ho verificate riproducendo i suoi banchi e
+misurando sui dati reali del progetto. Tre proposte reggono, quattro sono da scartare, e due
+contengono errori che avrebbero peggiorato il prodotto.
+
+### Reggono
+
+**1. Ancoraggio della deriva periodico.** Era la proposta numero 2, ed è quella con il
+rapporto migliore. Il `DriftCheck` esisteva ma girava due volte per sessione. Misurato su un
+random walk di bias, dieci minuti:
+
+| deriva/step | nessun ancoraggio | ogni 5 s |
+|---|---|---|
+| 0,0005 | 0,0209 | **0,0167** |
+| 0,0015 | **0,2229** | **0,0467** |
+| 0,0040 | 0,4887 | **0,1090** |
+
+A deriva moderata è un guadagno di cinque volte. **Implementato** in `DriftSchedule`: un tasto
+"Verifica deriva" appare nel menu Sistema quando sono passati cinque secondi, mai mentre scrivi.
+
+**2. Correzione a forza piena, non al 50%.** Il subagente proponeva di mediare la correzione.
+Ho misurato entrambe contro "nessun ancoraggio", cosa che lui non aveva fatto:
+
+| deriva/step | pieno | metà |
+|---|---|---|
+| 0,0005 | **0,0167** | 0,0328 |
+| 0,0015 | **0,0467** | 0,2038 |
+| 0,0040 | **0,1090** | 0,3533 |
+
+Il blending non smorza il rumore: lascia metà della deriva e aspetta l'ancoraggio successivo per
+dimezzarla ancora, cosa che non converge. **Corretto a gain 1,0**, con il motivo scritto nel
+codice.
+
+**3. Nessun cambiamento al filtro.** Il Kalman proposto come "guadagno massimo" (−90%) è
+misurato su un banco che usa una deriva di 0,0007/step e un rumore di 0,010. Nel progetto il
+rumore reale del soggetto 1 è 0,102 e del soggetto 2 è 0,257. Nella sua stessa tabella, a
+0,257 il Kalman **perde** (0,2186 contro 0,2049 di one-euro). Il −90% vale solo in condizioni
+migliori di quelle reali. **Non implementato**: il filtro attuale regge dove conta.
+
+### Scartate, con il motivo
+
+**OpenCV.** Il subagente l'ha compilata davvero: 182 MB di framework, binario da 52 KB a
+14 MB, e **collisione di classe ObjC**: `KalmanFilter` esiste sia in OpenCV sia in
+`CinematicFraming` di macOS, quindi warning a ogni avvio e rischio di cast sporadici. Il
+guadagno misurato della fusione occhi+posa che OpenCV abiliterebbe è **0,7%** (0,1000 → 0,0993).
+Costo 4-8 ore. **No.**
+
+**Fusione binoculare a monte.** Questa è la correzione più importante. Il subagente riporta
+−32/−43%. La teoria con la sua stessa formula dà −29% solo a correlazione zero. Ho misurato la
+correlazione **reale** fra i due occhi su 1839 frame:
+
+| Asse | Correlazione | Guadagno della media |
+|---|---|---|
+| X | **0,99** | **0,25%** |
+| Y | 0,16 | 23,8% |
+
+Sull'asse X (quello che conta di più) i due occhi sbagliano **insieme**, perché l'errore è la
+posa della testa, non i landmark. Mediarli non guadagna nulla. E frame con un occhio corrotto:
+**0 su 1839**. Il −43% del suo banco viene da blink iniettati al 5%, che nei dati reali non ci
+sono.
+
+Inoltre la regressione usa già le 4 colonne oculari con pesi appresi: misurato, la media a monte
+cambia l'errore dello **0,03%**.
+
+**Predizione a traiettoria.** Il subagente dice che peggiora, e ha ragione: 0,0140 → 0,1561 con
+un frame di anticipo. Conferma la scelta già fatta di non compensare.
+
+**Vision Pro, MediaPipe Iris, vergenza.** Nessuna API pubblica, guadagno solo su un soggetto,
+errore double del pavimento. Coerenti con quanto già deciso.
+
+### Cosa non ha misurato e andrebbe misurato
+
+- Il Kalman con il rumore **reale** del soggetto 2 (0,257): la sua tabella suggerisce che perde,
+  ma non ha provato a tarare q su quel livello.
+- La fusione binoculare **dentro il fit** come pesi per asse: l'asse Y guadagnerebbe il 24% se
+  gli si desse peso diverso dall'asse X. Idea da provare, non ancora fatta.

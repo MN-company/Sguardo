@@ -1139,4 +1139,24 @@ check(abs(nominal - (staticTime + pursuitTime + GuidedTest.Phase.reading.nominal
 check(nominal > 35 && nominal < 60,
       String(format: "the timed phases take about %.0f s before writing", nominal))
 
-print("\(checks) checks passed; guided targets, calibration cost, recovery and tracking included")
+
+// MARK: - Periodic drift anchoring (measured, and corrected against the source)
+
+// The schedule decides when to offer the check. It must never interrupt writing, and must
+// honour the minimum spacing.
+var schedule = DriftSchedule()
+check(schedule.shouldAnchor(now: 100, userIsWriting: false), "the first anchor is offered at once")
+check(!schedule.shouldAnchor(now: 100, userIsWriting: true), "never while the user is writing")
+schedule.markAnchored(at: 100)
+check(!schedule.shouldAnchor(now: 101, userIsWriting: false), "not immediately after an anchor")
+check(schedule.shouldAnchor(now: 100 + DriftSchedule.interval + 0.1, userIsWriting: false),
+      "offered again after the interval")
+
+// Correction applies the measurement directly. Blending at half leaves half the drift in
+// place: measured 0.2038 against 0.0467 on a ten-minute random walk.
+let measured = Point(0.05, -0.02)
+let corrected = DriftSchedule.correctedOffset(current: Point(0, 0), measured: measured)
+check(abs(corrected.x - 0.05) < 1e-9 && abs(corrected.y + 0.02) < 1e-9,
+      "the correction reaches the measured offset in one anchor")
+
+print("\(checks) checks passed; drift schedule, guided targets, calibration and tracking included")
