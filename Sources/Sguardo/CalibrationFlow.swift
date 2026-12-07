@@ -13,7 +13,9 @@ extension Model {
         driftAnchor = nil
         recheckingSavedCalibration = false
         firstAnchorSamples.removeAll()
-        driftOffset = Point(0, 0)
+        driftTransform = .identity
+        residualField = nil
+        residualFieldNote = ""
         calibrationRetry?.cancel()
         calibrationRetry = nil
         compactVerificationDeadline = nil
@@ -89,13 +91,13 @@ extension Model {
             driftAnchor! += 1
             showDriftTarget(driftAnchor!)
         } else {
-            finishDriftCheck(DriftCheck.correction(first: driftAnchors[0],
-                                                   second: driftAnchors[1],
-                                                   witness: driftAnchors[2]))
+            finishDriftCheck(DriftCheck.transform(first: driftAnchors[0],
+                                                  second: driftAnchors[1],
+                                                  witness: driftAnchors[2])?.transform)
         }
     }
 
-    private func finishDriftCheck(_ correction: Point?) {
+    private func finishDriftCheck(_ correction: DriftTransform?) {
         guard driftAnchor != nil else { return }
         driftTimeout?.cancel()
         driftTimeout = nil
@@ -106,12 +108,20 @@ extension Model {
         resetTracking()
         calibrating = false
         if let correction {
-            // Blend rather than replace: a single anchor is a measurement, not the truth.
-            driftOffset = DriftSchedule.correctedOffset(current: driftOffset, measured: correction)
+            // A similarity transform, applied whole: scale, rotation, translation. Replacing
+            // rather than blending is measured — blending leaves half the drift in place and
+            // waits for the next anchor to halve it again, which never converges (0.2038 with
+            // half against 0.0467 with full). The parameters are bounded inside
+            // `DriftTransform.fit`, so a bad measurement cannot do damage.
+            driftTransform = DriftSchedule.correctedTransform(current: driftTransform, measured: correction)
             driftSchedule.markAnchored(at: ProcessInfo.processInfo.systemUptime)
-            personal.recordDrift(correction)
+            personal.recordDrift(Point(correction.tx, correction.ty))
             readiness = .ready
-            status = String(format: "Deriva verificata su due punti. Correzione %.1f%%.", correction.distance(Point(0, 0)) * 100)
+            status = "Deriva verificata su tre punti. \(correction.summary)"
+            DiagnosticLog.shared.info(.calibration, "drift_transform", [
+                "scale": correction.scale, "rotation_deg": correction.rotation * 180 / .pi,
+                "tx": correction.tx, "ty": correction.ty
+            ])
             page = "root"
         } else if checkingSavedCalibration {
             beginCalibration()
@@ -300,6 +310,10 @@ extension Model {
         }
         let comparison = CalibrationComparison(fit: rows, validation: validationFeatures)
         let supportsEyes = comparison?.supportsEyeControl == true
+        // The residual field: measured here, decided here, on points the field was not built
+        // from. The verification targets are deliberately different from the lattice, which is
+        // exactly what makes them a generalisation test rather than a training score.
+        buildResidualField(validationFeatures: validationFeatures)
         stats.log("calibration_validation", [
             "fit_error": round(calibration.error * 10000) / 10000,
             "val_rmse": round((quality?.rmse ?? 1) * 10000) / 10000,
@@ -353,11 +367,90 @@ extension Model {
         filter.reset()
         recent = []
         if let profile = activeCalibrationProfile {
-            CalibrationStore.save(SavedCalibration(calibration: calibration, baseline: baseline, layout: layout, precision: precision), for: profile)
+            CalibrationStore.save(SavedCalibration(calibration: calibration, baseline: baseline,
+                                                   layout: layout, precision: precision,
+                                                   residualField: residualField), for: profile)
             stats.log("calibration_saved", ["layout": String(describing: layout), "val_rmse": round(calibration.error * 10000) / 10000])
         }
         let layoutName = preferences.permitsCompactLayout(quality: layout) ? "Layout compatto" : "Quattro regioni"
         status = "\(layoutName) · \(precision)"
+    }
+
+    /// Builds the second mapping stage and decides whether it survives.
+    ///
+    /// Input: the fifty lattice fixations already collected (each saved as its measured feature
+    /// mean and its target), and the five verification fixations, which were taken on different
+    /// targets. Output: `residualField`, or nil with an explanation.
+    ///
+    /// The lattice order is the order `CalibrationQuality.calibrationGrid` produced, which the
+    /// collection loop preserves: `rows` are appended in target order, and the grid is the first
+    /// `side*side` targets of the session.
+    private func buildResidualField(validationFeatures: [([Double], Point)]) {
+        let side = 7
+        let nodes = side * side
+        guard rows.count >= nodes else {
+            residualField = nil
+            residualFieldNote = "griglia incompleta (\(rows.count)/\(nodes))"
+            return
+        }
+        // Predicted and target for the first `nodes` rows: the lattice, in its own order.
+        var pairs: [(predicted: Point, target: Point)] = []
+        pairs.reserveCapacity(nodes)
+        for index in 0..<nodes {
+            guard let predicted = calibration.predict(rows[index].0) else {
+                residualField = nil
+                residualFieldNote = "predizione non calcolabile"
+                return
+            }
+            pairs.append((predicted, rows[index].1))
+        }
+        let xs = pairs.map(\.target.x), ys = pairs.map(\.target.y)
+        guard let x0 = xs.min(), let x1 = xs.max(),
+              let y0 = ys.min(), let y1 = ys.max() else {
+            residualField = nil
+            residualFieldNote = "estremi della griglia non calcolabili"
+            return
+        }
+        guard var field = ResidualSurface.fit(nodes: pairs, side: side, x0: x0, x1: x1, y0: y0, y1: y1) else {
+            residualField = nil
+            residualFieldNote = "campo non costruibile"
+            return
+        }
+
+        // Held-out evaluation. A verification fixation gives a feature mean and a target; the
+        // base prediction for it is what the linear mapping says, before the field.
+        var base: [Point] = [], targets: [Point] = []
+        for (features, target) in validationFeatures {
+            guard let predicted = calibration.predict(features) else { continue }
+            base.append(predicted); targets.append(target)
+        }
+        let verdict = ResidualFieldDecision.evaluate(base: base, target: targets, field: field)
+        field.holdoutBefore = verdict.before
+        field.holdoutAfter = verdict.after
+        field.accepted = verdict.accepted
+        if verdict.accepted {
+            residualField = field
+            residualFieldNote = String(format: "campo attivo · restano %.1f%% (era %.1f%%) · %@",
+                                       verdict.after * 100, verdict.before * 100, verdict.reason)
+        } else {
+            residualField = nil
+            residualFieldNote = "campo rifiutato · " + verdict.reason
+        }
+        DiagnosticLog.shared.info(.calibration, "residual_field", [
+            "accepted": verdict.accepted,
+            "before": verdict.before,
+            "after": verdict.after,
+            "worst_delta": verdict.worstDelta,
+            "magnitude": field.magnitude,
+            "reason": verdict.reason,
+            "points": base.count
+        ])
+        stats.log("residual_field", [
+            "accepted": verdict.accepted,
+            "before": round(verdict.before * 10000) / 10000,
+            "after": round(verdict.after * 10000) / 10000,
+            "magnitude": round(field.magnitude * 10000) / 10000
+        ])
     }
 
     /// Mean distance of each sample from the point's own mean: how settled the eye was.

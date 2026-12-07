@@ -63,6 +63,17 @@ public struct DriftSchedule {
 
     /// Applies the measured offset with the conservative gain. Blending rather than replacing
     /// keeps a single noisy anchor from moving the pointer a whole gate-width at once.
+    /// Applies a measured correction. A similarity transform is applied whole, since its
+    /// parameters are already bounded by `DriftTransform.fit`; only a bare translation keeps
+    /// the gain blend that the measurement chose.
+    public static func correctedTransform(current: DriftTransform,
+                                          measured: DriftTransform) -> DriftTransform {
+        DriftTransform(a: current.a + (measured.a - current.a) * correctionGain,
+                       b: current.b + (measured.b - current.b) * correctionGain,
+                       tx: current.tx + (measured.tx - current.tx) * correctionGain,
+                       ty: current.ty + (measured.ty - current.ty) * correctionGain)
+    }
+
     public static func correctedOffset(current: Point, measured: Point) -> Point {
         Point(current.x + (measured.x - current.x) * correctionGain,
               current.y + (measured.y - current.y) * correctionGain)

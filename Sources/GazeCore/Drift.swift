@@ -71,6 +71,34 @@ public enum DriftCheck {
         return offset
     }
 
+    /// Similarity transform from three fixations, with the third as witness.
+    ///
+    /// This is the form the app now uses, and the reason is measured. A translation assumes the
+    /// mapping only slides; leaning back or rolling the head instead *scales* and *rotates* it,
+    /// so a translation correction removes the part of the error that happens to average out and
+    /// leaves the part that grows towards the edges. `DriftTransform` costs one extra parameter
+    /// per axis and covers both cases with the same three fixations.
+    ///
+    /// The three points are not averaged: the transform is fitted to all three at once, and then
+    /// every point must land within `DriftTransform.residualTolerance` of its target. A single
+    /// bad fixation therefore shows up as a residual instead of being blended into a plausible
+    /// offset — which is exactly what the witness was for.
+    public static func transform(first: [Point], second: [Point], witness: [Point])
+        -> (transform: DriftTransform, worstResidual: Double)? {
+        guard let a = robustCentre(first),
+              let b = robustCentre(second),
+              let c = robustCentre(witness) else { return nil }
+        let measured = [a, b, c]
+        guard let fitted = DriftTransform.fit(sources: measured, targets: targets) else { return nil }
+        guard fitted.worstResidual <= DriftTransform.residualTolerance else { return nil }
+        // A correction that has to move further than half a key is not drift, it is a wrong
+        // mapping or a wrong fixation. Refusing keeps a bad measurement from being applied
+        // silently for the rest of the session.
+        guard fitted.transform.translationMagnitude <= DriftTransform.translationRange,
+              abs(fitted.transform.scale - 1) <= 0.15 else { return nil }
+        return fitted
+    }
+
     /// Translation from three points, where the third witnesses the first two.
     ///
     /// The offset is the median of the three per-point estimates, so no single point decides.

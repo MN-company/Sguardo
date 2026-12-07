@@ -261,7 +261,19 @@ struct Tile: Identifiable {
     /// Samples for each drift anchor in turn; three anchors are needed for the witness check.
     var driftAnchors: [[Point]] = []
     var firstAnchorSamples: [Point] = []
-    var driftOffset = Point(0, 0)
+    /// Drift as a similarity transform (scale, rotation, translation), not a bare translation.
+    /// Leaning back moves the prediction away from the screen centre; rolling the head swings
+    /// the corners. A translation can express neither, and leaves an error that grows towards
+    /// the edges of the screen — the "right in the middle, wrong at the sides" failure.
+    var driftTransform = DriftTransform.identity
+    /// Translation part only, kept for the status line and the existing checks.
+    var driftOffset: Point { Point(driftTransform.tx, driftTransform.ty) }
+    /// The measured part of the mapping error a linear model cannot express: a bilinear field
+    /// of residuals sampled on the calibration lattice. Nil until a calibration produces one
+    /// that beats its own held-out points.
+    @Published var residualField: ResidualSurface?
+    /// Why the field was accepted or refused, shown in the log and the settings screen.
+    var residualFieldNote = ""
     var recent = [Point](), lastValid = 0.0, lastSample = 0.0, timer: Timer?, started = false
     var appChoices = [NSRunningApplication](), appOffset = 0
     var lastEvidence = [Double]()
@@ -276,11 +288,16 @@ struct Tile: Identifiable {
             return
         }
         foreground = NSApp.isActive
+        // Ask for Accessibility on first launch. It was only asked from the menu, so the app
+        // could run for days without ever being able to write into another app, with no signal
+        // beyond a line of text nobody had opened the menu to read.
+        requestAccessibilityOnce()
         if let profile = activeCalibrationProfile, let saved = CalibrationStore.load(profile) {
             calibration = saved.calibration
             baseline = saved.baseline
             layout = saved.layout
             precision = saved.precision
+            residualField = saved.residualField
             readiness = .verifyingSaved
             beginDriftCheck(checkingSavedCalibration: true)
             status = "Verifica rapida della calibrazione salvata."
@@ -392,8 +409,7 @@ struct Tile: Identifiable {
             // AXIsProcessTrustedWithOptions only works reliably for notarized apps. For a
             // local development build macOS silently ignores it, so also offer the pane and
             // say exactly what to do: add the app with "+" (not a switch) and then relaunch.
-            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            requestAccessibilityOnce()
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
         }
         let camText = cam == .authorized ? "Fotocamera: OK" : "Fotocamera: richiesta/non autorizzata"
@@ -403,6 +419,28 @@ struct Tile: Identifiable {
         status = "\(camText) · \(axText)"
         stats.log("permissions_checked", ["camera_authorized": cam == .authorized, "accessibility": ax,
                                          "bundle_path": Bundle.main.bundleURL.path])
+    }
+
+    /// Asks macOS for the Accessibility permission, at most once per install.
+    ///
+    /// The user reported that the app never asked. It did not: the request only ran from
+    /// "Controlla permessi" in the menu, so unless someone opened that menu and clicked, the
+    /// system prompt was never shown and the app silently could not write into other apps.
+    ///
+    /// Asked once, on the first launch that is not the demo, and remembered with a key that is
+    /// also cleared by "Dimentica tutto" so the diagnostic path is repeatable. A permission
+    /// prompt is a system dialog with no "no": it must not reappear on every launch and train
+    /// the user to dismiss it without reading.
+    private func requestAccessibilityOnce() {
+        let key = "sguardo.accessibilityAsked"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        DiagnosticLog.shared.info(.session, "accessibility_prompt", [
+            "granted": AXIsProcessTrusted(),
+            "bundle": Bundle.main.bundleURL.path
+        ])
     }
 
     /// True when Sguardo may write into other apps. Re-evaluated on every check because
@@ -476,6 +514,7 @@ struct Tile: Identifiable {
             baseline = saved.baseline
             layout = saved.layout
             precision = saved.precision
+            residualField = saved.residualField
             page = "calibration"
             readiness = .verifyingSaved
             // Offer the check, do not assume it passed. The drift check is the same two-anchor
@@ -734,6 +773,9 @@ struct Tile: Identifiable {
     func forgetPersonal() {
         PersonalStore.forget()
         personal = PersonalModel()
+        // Forget the "already asked" flag too, so the permission prompt can be reproduced when
+        // someone is diagnosing why insertion into another app does not work.
+        UserDefaults.standard.removeObject(forKey: "sguardo.accessibilityAsked")
         stats.log("personal_forgotten", [:])
         status = "Ho dimenticato tutto ciò che avevo imparato su di te."
     }
@@ -807,11 +849,23 @@ struct Tile: Identifiable {
             return
         }
         result = .accepted
+        // Order matters, and it is the order of the two causes:
+        //  1. the residual field corrects a *fixed* error of the linear mapping (lens, screen
+        //     perspective, off-axis eye) — it is a property of the geometry, so it applies to
+        //     the mapped point directly;
+        //  2. the drift transform corrects a *change* of that geometry (head moved, posture
+        //     shifted) — it acts on the corrected point.
+        // Applying them the other way round would let a scale correction change which part of
+        // the field is sampled, which is not what a head movement does.
+        let mapped = residualField.map { $0.correct(raw) } ?? raw
         if let anchor = driftAnchor {
-            collectDrift(raw, time: o.time, anchor: anchor)
+            // The anchor measures where the mapping — including the field — puts the gaze.
+            // Measuring the raw prediction here and correcting the field-corrected one would
+            // attribute the field's own offset to drift and remove the field's benefit.
+            collectDrift(mapped, time: o.time, anchor: anchor)
             return
         }
-        let p = Point(raw.x + driftOffset.x, raw.y + driftOffset.y)
+        let p = driftTransform.apply(mapped)
         if now - lastValid > 0.5 {
             filter.reset(); magnet.reset(); recent = []; rawRecent = []
         }

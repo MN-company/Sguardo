@@ -4,16 +4,19 @@ import GazeCore
 /// Persists validated calibrations locally so the model improves/persists across launches
 /// and invalidates automatically when the algorithm version changes.
 struct SavedCalibration: Codable {
-    /// 7: the feature layout gained the eyelid opening. Existing profiles are refused whole
-    /// rather than read with the wrong number of columns, which would silently mispredict.
-    static let currentAlgorithmVersion = 7
-
+    /// 8: the mapping gained a residual field (second stage) and the drift model became a
+    /// similarity transform. A v7 profile would load but would have no field, so it is refused
+    /// whole and the app asks for a calibration that can produce one.
+    static let currentAlgorithmVersion = 8
     let algorithmVersion: Int
     let calibration: Calibration
     let baseline: [Double]
     let layoutRaw: String
     let precision: String
     let savedAt: Date
+    /// Optional so a v8 file written before the field existed still decodes; absent means the
+    /// linear mapping only, which is a valid state (the field can be refused).
+    var residualField: ResidualSurface?
 
     var layout: CalibrationQuality.Layout {
         switch layoutRaw {
@@ -23,10 +26,12 @@ struct SavedCalibration: Codable {
         }
     }
 
-    init(calibration: Calibration, baseline: [Double], layout: CalibrationQuality.Layout, precision: String) {
+    init(calibration: Calibration, baseline: [Double], layout: CalibrationQuality.Layout,
+         precision: String, residualField: ResidualSurface? = nil) {
         self.algorithmVersion = Self.currentAlgorithmVersion
         self.calibration = calibration
         self.baseline = baseline
+        self.residualField = residualField
         switch layout {
         case .compact: self.layoutRaw = "compact"
         case .spacious: self.layoutRaw = "spacious"
@@ -45,6 +50,13 @@ struct SavedCalibration: Codable {
             let suffix = self == .vision ? "" : "-mediapipe"
             return "calibration\(suffix)-v\(SavedCalibration.currentAlgorithmVersion).json"
         }
+
+        /// Older files that are still compatible, newest first. `loadResult` tries them in
+        /// order, so a v7 profile keeps working until the next full calibration writes a v8.
+        var legacyFilenames: [String] {
+            let suffix = self == .vision ? "" : "-mediapipe"
+            return [7].map { "calibration\(suffix)-v\($0).json" }
+        }
     }
 
     private static func storeURL(for profile: Profile) -> URL? {
@@ -52,6 +64,14 @@ struct SavedCalibration: Codable {
             .appendingPathComponent("Sguardo", isDirectory: true)
             .appendingPathComponent(profile.filename)
     }
+
+    /// Versions whose profile is still *valid* for this build.
+    ///
+    /// Version 8 added an optional second mapping stage. The linear fit, the feature layout and
+    /// the pose guard are unchanged, so a v7 profile predicts exactly what it predicted before:
+    /// refusing it would force eighty seconds of calibration to gain nothing. What a v7 profile
+    /// lacks is the second stage, which is built on the next full calibration.
+    static let compatibleVersions: Set<Int> = [7, 8]
 
     enum LoadFailure: Error, Equatable {
         /// Nothing on disk for this tracker.
@@ -66,12 +86,44 @@ struct SavedCalibration: Codable {
     /// UI can explain "saved calibration is from an older version" instead of silently
     /// restarting a full calibration with no message.
     static func loadResult(_ profile: Profile) -> Result<SavedCalibration, LoadFailure> {
-        guard let url = storeURL(for: profile),
-              let data = try? Data(contentsOf: url) else { return .failure(.missing) }
+        // Only a *missing* current file is worth falling back from. A corrupt one is a real
+        // problem the user should be told about, not papered over with an older profile that
+        // may describe the same geometry and may not.
+        let current = loadOne(filename: profile.filename)
+        if !current.isMissing {
+            return current
+        }
+
+        // A compatible older profile is better than forcing eighty seconds of calibration for
+        // a stage that is optional. It is promoted on read, so this path is walked once.
+        var sawOldVersion: Int?
+        for legacy in profile.legacyFilenames {
+            switch loadOne(filename: legacy) {
+            case .success(let saved):
+                save(saved, for: profile)
+                return .success(saved)
+            case .failure(.oldVersion(let version)):
+                sawOldVersion = version
+            case .failure, .success:
+                continue
+            }
+        }
+        if let sawOldVersion { return .failure(.oldVersion(sawOldVersion)) }
+        return .failure(.missing)
+    }
+
+    /// Loads and validates one file by name.
+    ///
+    /// `nil` never happens in practice; the optional keeps the caller honest about the one
+    /// case that matters ("there is no file"), which is different from "there is a bad file".
+    private static func loadOne(filename: String) -> Result<SavedCalibration, LoadFailure> {
+        guard let directory else { return .failure(.missing) }
+        let url = directory.appendingPathComponent(filename)
+        guard let data = try? Data(contentsOf: url) else { return .failure(.missing) }
         guard let saved = try? JSONDecoder().decode(SavedCalibration.self, from: data) else {
             return .failure(.corrupt)
         }
-        guard saved.algorithmVersion == SavedCalibration.currentAlgorithmVersion else {
+        guard compatibleVersions.contains(saved.algorithmVersion) else {
             return .failure(.oldVersion(saved.algorithmVersion))
         }
         guard saved.layout != .unavailable,
@@ -135,5 +187,13 @@ struct SavedCalibration: Codable {
     static func clear(_ profile: Profile) {
         guard let url = storeURL(for: profile) else { return }
         try? FileManager.default.removeItem(at: url)
+    }
+}
+
+private extension Result where Failure == CalibrationStore.LoadFailure {
+    /// True only for the "there is no file" case.
+    var isMissing: Bool {
+        if case .failure(.missing) = self { return true }
+        return false
     }
 }

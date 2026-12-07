@@ -1375,4 +1375,227 @@ if let centre = DriftCheck.robustCentre(withOutlier) {
           "one corrupted frame does not move the centre (\(centre.distance(Point(0.5, 0.5))))")
 }
 
-print("\(checks) checks passed; drift witness, online calibration, weighted fit and tracking included")
+
+// MARK: - Second mapping stage: the error a linear model cannot express
+//
+// These checks encode the measurements in `ResidualSurface`, so a future edit that breaks the
+// gain cannot pass silently. The bench that produced the numbers is described in the type.
+
+var syntheticState: UInt64 = 777
+func syntheticRandom() -> Double {
+    syntheticState = syntheticState &* 6364136223846793005 &+ 1
+    return Double(syntheticState >> 11) / Double(UInt64.max >> 11)
+}
+func syntheticGauss() -> Double {
+    let u1 = max(1e-12, syntheticRandom()), u2 = syntheticRandom()
+    return (-2 * log(u1)).squareRoot() * cos(2 * .pi * u2)
+}
+
+/// Screen point -> twelve features through a nonlinear mapping (cubic lens term plus a
+/// screen-perspective term), averaged over 30 samples exactly as the app averages a point.
+///
+/// The noise generator is file-scoped on purpose. Seeding it inside the function made every call
+/// produce the *same* noise sequence, so averaging thirty samples left a deterministic offset
+/// that a surface could learn perfectly — the check then "proved" a gain on a clean calibration.
+func syntheticMapping(distortion k: Double, noise: Double,
+                      target: Point) -> [Double] {
+    var sum = [Double](repeating: 0, count: 12)
+    for _ in 0..<30 {
+        let cx = target.x - 0.5, cy = target.y - 0.5
+        let r2 = cx * cx + cy * cy
+        let lx = cx * (1 + k * r2), ly = cy * (1 + k * r2)
+        let py = ly * (1 - k * 0.7 * (0.5 - ly))
+        let ex = lx * (1 + k * 0.5 * ly)
+        let f = [1,
+                 0.5 + ex * 0.22 + syntheticGauss() * noise - 0.5,
+                 0.5 + py * 0.22 + syntheticGauss() * noise - 0.5,
+                 0.5 + ex * 0.215 + syntheticGauss() * noise - 0.5,
+                 0.5 + py * 0.215 + syntheticGauss() * noise - 0.5,
+                 syntheticGauss() * noise * 0.4, syntheticGauss() * noise * 0.4,
+                 syntheticGauss() * noise * 0.4,
+                 syntheticGauss() * noise * 0.5, syntheticGauss() * noise * 0.5,
+                 syntheticGauss() * noise * 0.5,
+                 -0.03 * py + syntheticGauss() * noise]
+        for i in 0..<12 { sum[i] += f[i] }
+    }
+    return sum.map { $0 / 30 }
+}
+
+do {
+    let lattice = CalibrationQuality.calibrationGrid.filter { _ in true }.prefix(49).map { $0 }
+    func calibrate(_ k: Double) -> (Calibration, [Point], [Point]) {
+        var rows = [([Double], Point)]()
+        for target in lattice { rows.append((syntheticMapping(distortion: k, noise: 0.002, target: target), target)) }
+        var calibration = Calibration()
+        _ = calibration.fitRobust(rows, penaltyShape: FeatureLayout.penalties(),
+                                  collectionWeights: Array(repeating: 1, count: rows.count))
+        // Held-out points that are *not* lattice nodes and not verification targets either.
+        var base = [Point](), truth = [Point]()
+        for row in 0..<5 {
+            for column in 0..<5 {
+                let p = Point(0.20 + 0.60 * Double(column) / 4, 0.25 + 0.54 * Double(row) / 4)
+                guard let predicted = calibration.predict(
+                    syntheticMapping(distortion: k, noise: 0.002, target: p)) else { continue }
+                base.append(predicted); truth.append(p)
+            }
+        }
+        return (calibration, base, truth)
+    }
+
+    func rmse(_ values: [Point], _ targets: [Point]) -> Double {
+        let total = zip(values, targets).reduce(0.0) { $0 + pow($1.0.distance($1.1), 2) }
+        return (total / Double(values.count)).squareRoot()
+    }
+
+    // A clean calibration has nothing to correct: the stage must be refused, not invented.
+    let (clean, cleanBase, cleanTruth) = calibrate(0.0)
+    var cleanPairs = [(predicted: Point, target: Point)]()
+    for target in lattice {
+        guard let predicted = clean.predict(syntheticMapping(distortion: 0, noise: 0.002, target: target))
+        else { continue }
+        cleanPairs.append((predicted, target))
+    }
+    let xs = cleanPairs.map(\.target.x), ys = cleanPairs.map(\.target.y)
+    if let field = ResidualSurface.fit(nodes: cleanPairs, side: 7,
+                                       x0: xs.min()!, x1: xs.max()!, y0: ys.min()!, y1: ys.max()!) {
+        let verdict = ResidualFieldDecision.evaluate(base: cleanBase, target: cleanTruth, field: field)
+        check(!verdict.accepted,
+              "a clean calibration does not invent a correction (\(verdict.reason))")
+        // And the surface must be harmless where it is not accepted: it is only applied when it is.
+        let idempotent = cleanBase.allSatisfy { field.correct($0).distance($0) < 0.05 }
+        check(idempotent, "the surface is bounded, so a refused one cannot move the pointer far")
+    } else {
+        check(false, "a clean calibration still produces a fittable surface")
+    }
+
+    // A distorted calibration must produce a correction that generalises, and it must improve
+    // every held-out point rather than averaging a win.
+    let (distorted, base, truth) = calibrate(0.5)
+    var pairs = [(predicted: Point, target: Point)]()
+    for target in lattice {
+        guard let predicted = distorted.predict(syntheticMapping(distortion: 0.5, noise: 0.002,
+                                                                target: target)) else { continue }
+        pairs.append((predicted, target))
+    }
+    let dxs = pairs.map(\.target.x), dys = pairs.map(\.target.y)
+    if let field = ResidualSurface.fit(nodes: pairs, side: 7,
+                                       x0: dxs.min()!, x1: dxs.max()!,
+                                       y0: dys.min()!, y1: dys.max()!) {
+        let before = rmse(base, truth)
+        let after = rmse(base.map { field.correct($0) }, truth)
+        let verdict = ResidualFieldDecision.evaluate(base: base, target: truth, field: field)
+        check(verdict.accepted, "a distorted calibration accepts the second stage (\(verdict.reason))")
+        check(after < before * 0.92,
+              String(format: "the second stage removes the mapping error (%.4f -> %.4f)", before, after))
+        // The correction must be applied at the prediction, not at the target: correcting twice
+        // used to integrate the surface and overshoot.
+        let twice = base.map { field.correct(field.correct($0)) }
+        check(rmse(twice, truth) > after * 0.98,
+              "applying the correction twice does not improve on applying it once")
+    } else {
+        check(false, "a distorted calibration produces a surface")
+    }
+
+    // A surface with garbage coefficients must be inert, never poisoning the pointer.
+    var broken = ResidualSurface(wx: [Double.nan] + Array(repeating: 0, count: 9),
+                                 wy: Array(repeating: 0, count: 10),
+                                 x0: 0.15, x1: 0.85, y0: 0.20, y1: 0.84)
+    let probe = Point(0.4, 0.5)
+    check(broken.correct(probe).x.isFinite, "a surface with non-finite coefficients is inert")
+    broken.wx = Array(repeating: 1e9, count: 10)
+    broken.wy = Array(repeating: 1e9, count: 10)
+    check(broken.correct(probe).distance(probe) <= ResidualSurface.maximumCorrection * 2,
+          "an absurd surface cannot move the pointer beyond the clamp")
+}
+
+// MARK: - Drift as a similarity transform
+//
+// The old check estimated a translation. Leaning back scales the mapping and rolling the head
+// rotates it; a translation expresses neither, and the residue grows towards the corners. These
+// checks hold the measured numbers.
+
+do {
+    func drifted(_ p: Point, scale: Double, rollDegrees: Double) -> Point {
+        let roll = rollDegrees * .pi / 180
+        let a = scale * cos(roll), b = scale * sin(roll)
+        let x = p.x - 0.5, y = p.y - 0.5
+        return Point(0.5 + a * x - b * y + 0.01, 0.5 + b * x + a * y - 0.01)
+    }
+    func fixations(_ make: (Point) -> Point) -> ([Point], [Point], [Point]) {
+        func measure(_ target: Point) -> [Point] {
+            let p = make(target)
+            return (0..<30).map { index in
+                Point(p.x + (Double(index % 3) - 1) * 0.002,
+                      p.y + (Double(index % 5) - 2) * 0.001)
+            }
+        }
+        return (measure(DriftCheck.targets[0]), measure(DriftCheck.targets[1]),
+                measure(DriftCheck.targets[2]))
+    }
+
+    // A pure scale change: the new estimate must beat the old translation decisively.
+    let (s0, s1, s2) = fixations { drifted($0, scale: 1.06, rollDegrees: 0) }
+    if let fitted = DriftCheck.transform(first: s0, second: s1, witness: s2) {
+        // The transform maps *measured* to *true*, so a drift that pushed measurements 6% out
+        // is undone by a 1/1.06 = 0.943 factor. Asserting 1.06 here made a passing check fail.
+        check(abs(fitted.transform.scale - 1 / 1.06) < 0.01,
+              String(format: "a scale change is measured (%.3f)", fitted.transform.scale))
+        // Residual error over the screen: the transform must be far better than identity.
+        var withTransform = 0.0, withTranslationOnly = 0.0
+        var count = 0.0
+        for row in 0..<5 {
+            for column in 0..<5 {
+                let truth = Point(0.1 + 0.8 * Double(column) / 4, 0.15 + 0.7 * Double(row) / 4)
+                let observed = drifted(truth, scale: 1.06, rollDegrees: 0)
+                let corrected = fitted.transform.apply(observed)
+                withTransform += pow(corrected.distance(truth), 2)
+                let translated = Point(observed.x + fitted.transform.tx,
+                                       observed.y + fitted.transform.ty)
+                withTranslationOnly += pow(translated.distance(truth), 2)
+                count += 1
+            }
+        }
+        let a = (withTransform / count).squareRoot()
+        let b = (withTranslationOnly / count).squareRoot()
+        check(a < b * 0.25,
+              String(format: "similarity beats translation on a scale drift (%.4f vs %.4f)", a, b))
+    } else {
+        check(false, "a scale drift is measurable")
+    }
+
+    // A pure roll: same story.
+    let (r0, r1, r2) = fixations { drifted($0, scale: 1.0, rollDegrees: 3.0) }
+    if let fitted = DriftCheck.transform(first: r0, second: r1, witness: r2) {
+        check(abs(fitted.transform.rotation * 180 / .pi + 3.0) < 0.6,
+              String(format: "a head roll is measured (%.2f deg)", fitted.transform.rotation * 180 / .pi))
+    } else {
+        check(false, "a roll drift is measurable")
+    }
+
+    // No drift: the transform must be near identity, and negligible.
+    let (i0, i1, i2) = fixations { $0 }
+    if let fitted = DriftCheck.transform(first: i0, second: i1, witness: i2) {
+        check(fitted.transform.isNegligible,
+              "with no drift the transform is identity (\(fitted.transform.summary))")
+    } else {
+        check(false, "a clean check is accepted")
+    }
+
+    // An impossible claim is refused rather than applied: a 30% scale is a wrong measurement.
+    let (w0, w1, w2) = fixations { drifted($0, scale: 1.32, rollDegrees: 0) }
+    check(DriftCheck.transform(first: w0, second: w1, witness: w2) == nil,
+          "a physically impossible scale is refused, not clamped silently")
+
+    // Identity composition and inversion, used when a new measurement replaces an old one.
+    let t = DriftTransform(a: 1.03, b: 0.02, tx: 0.01, ty: -0.012)
+    let round = t.inverted().map { $0.concatenating(t) }
+    if let round {
+        check(abs(round.a - 1) < 1e-9 && abs(round.b) < 1e-9
+              && abs(round.tx) < 1e-9 && abs(round.ty) < 1e-9,
+              "inverting then composing returns the identity")
+    } else {
+        check(false, "a valid transform is invertible")
+    }
+}
+
+print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

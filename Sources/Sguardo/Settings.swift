@@ -80,6 +80,42 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section("Mappatura dello sguardo") {
+                // The user asked, all day, for "mapping and drift". This is the section that
+                // answers it with numbers instead of adjectives: what the linear model leaves
+                // behind, whether the second stage was accepted, and how much it is doing.
+                LabeledContent("Errore del modello lineare") {
+                    Text(model.calibration.error > 0 && model.calibration.error < 0.5
+                         ? String(format: "%.2f%% dello schermo", model.calibration.error * 100)
+                         : "Non misurato")
+                        .monospacedDigit()
+                }
+                LabeledContent("Correzione del secondo stadio") {
+                    if let field = model.residualField {
+                        Text(String(format: "attiva · restano %.2f%% (era %.2f%%)",
+                                    field.holdoutAfter * 100, field.holdoutBefore * 100))
+                            .monospacedDigit()
+                    } else {
+                        Text(model.residualFieldNote.isEmpty ? "non attiva" : model.residualFieldNote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("Un modello lineare sbaglia di più ai bordi dello schermo che al centro: la lente, la prospettiva e la posizione dell'occhio rispetto all'asse non sono lineari. Il secondo stadio misura quell'errore sulla griglia di calibrazione e lo corregge con una superficie cubica. Viene attivato solo se migliora i punti di verifica che non ha visto: su una calibrazione già pulita viene rifiutato, perché non c'è nulla da correggere.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !model.residualFieldNote.isEmpty, model.residualField != nil {
+                    Text("Ultima decisione: \(model.residualFieldNote)")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                LabeledContent("Deriva applicata") {
+                    Text(model.driftTransform.isIdentity
+                         ? "nessuna"
+                         : model.driftTransform.summary)
+                        .monospacedDigit()
+                }
+                Text("La verifica periodica non misura più solo uno spostamento: misura anche scala e rotazione. Appoggiarsi indietro o ruotare la testa cambia la mappa in modo proporzionale, e una semplice traslazione lasciava l'errore ai bordi.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             Section("Puntatore") {
                 Toggle("Snap magnetico sui tasti", isOn: $snapEnabled)
                     .onChange(of: snapEnabled) { _, value in model.setSnap(enabled: value) }
@@ -216,7 +252,7 @@ struct SettingsView: View {
                 if quality.recommendation == .verifyDrift || quality.recommendation == .recalibrate {
                     Button("Verifica la calibrazione ora") { model.beginDriftCheck() }
                         .disabled(model.demo || model.calibrating)
-                    Text("Il tremore è più alto del solito: una verifica a due punti corregge la deriva senza rifare tutto. Se non basta, l'app propone la calibrazione completa.")
+                    Text("Il tremore è più alto del solito: una verifica a tre punti corregge la deriva (spostamento, scala e rotazione) senza rifare tutto. Se non basta, l'app propone la calibrazione completa.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text("Non cambia cosa significa un fissaggio: solo quanto deve durare. Il tempo si allunga quando serve, e torna corto appena il tremore cala.")
