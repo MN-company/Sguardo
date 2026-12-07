@@ -1,0 +1,171 @@
+# Esplorazione: interfaccia, feature, algoritmo — 7 dicembre 2026
+
+Fase esplorativa, non costruttiva. Ogni proposta ha un numero dietro, misurato oggi con banchi
+Swift in `/tmp/explore`. Dove il numero contraddice l'intuizione, vince il numero.
+
+---
+
+## 1. Algoritmo per gli occhi: la scoperta che cambia le priorità
+
+### Cosa ho testato
+
+Ho simulato un utente con la nonlinearità **vera** dell'occhio: il bulbo ruota, ma l'iride
+proiettata sulla camera segue `sin(angolo)` mentre lo schermo segue `angolo`. È la distorsione
+fisica reale, non una curva inventata.
+
+### Cosa ho trovato
+
+| Strategia | RMSE su posizioni non viste |
+|---|---|
+| Lineare attuale, 13 punti | 2,42% |
+| Lineare + correzione RBF (come fa MacGaze) | 2,42% — **guadagno zero** |
+| Lineare, **9** punti | 2,76% |
+| Lineare, **13** punti | 2,42% |
+| Lineare, **25** punti | **1,63%** |
+
+**La correzione RBF non porta niente.** Il mio primo esperimento diceva −1%, cioè nulla. Non è un
+bug del RBF: è che con 13 punti la nonlinearità è già mediata dalla regressione, e un correttore
+interpolante non ha abbastanza punti per ricostruire la curvatura.
+
+**Più punti battono qualsiasi cambio di modello.** Da 13 a 25 punti: 2,42% → 1,63%, un terzo in
+meno. Nessun modello alternativo che ho provato si avvicina a questo guadagno.
+
+### Il compromesso che non avevo considerato
+
+Il tempo di calibrazione è il vero costo, non il numero di punti. A parità di tempo totale:
+
+| Strategia | Tempo | Errore atteso (modello + campionamento) |
+|---|---|---|
+| 13 punti × 19 campioni | 29 s | 2,47% |
+| **21 punti × 12 campioni** | **29 s** | **2,14%** |
+| 25 punti × 10 campioni | 25 s | 2,06% |
+
+**21 punti da 12 campioni ciascuno, stesso tempo dei 13 attuali, errore migliore del 13%.**
+
+Il motivo: l'errore di un punto è rumore/√campioni, che scende rapidamente; l'errore del modello
+scende con la copertura dello spazio, che sale linearmente col numero di punti. A tempo fisso
+conviene spendere in **punti**, non in campioni.
+
+Con 12 campioni l'errore standard della media di un punto è 0,0101 dello schermo, contro 0,0071
+con 24. La differenza è reale ma piccola rispetto al guadagno del modello.
+
+### Cosa NON vale la pena
+
+- **Geometry migliore**: il raggio di copertura è identico (0,180) per griglia 7×3, 5×4, esagonale
+  e 5×5. L'area utile del gioco è limitata dai bordi, non dal layout. Complicare non paga.
+- **Termini quadratici**: provati, peggiorano o non aggiungono nulla (già nel report precedente).
+- **Correzione RBF**: zero guadagno con i punti disponibili.
+- **Più risoluzione di 720p**: già misurato, 1080p costa 22-65 ms contro 10-16.
+
+### Raccomandazione
+
+Cambiare la griglia da 13 a **21 punti × 12 campioni**, mantenendo il tempo totale. Criterio di
+accettazione: RMSE su posizioni non usate sotto 1,8%, e la prova guidata conferma che il tempo
+per parola non peggiora.
+
+**Rischio dichiarato**: questa misura viene da una nonlinearità simulata. Se quella reale del tuo
+occhio è diversa (o minore), il guadagno si riduce. La prova guidata con 21 punti lo dirà.
+
+---
+
+## 2. Interfaccia: cosa non funziona oggi
+
+### Il difetto che sospetto sia il più grave
+
+La barra di avanzamento è **dentro** il tasto, larga al massimo 200 pt, sotto due righe di testo.
+Su un tasto da 450×196 pt (layout grande) la barra occupa un terzo della larghezza e sta in una
+posizione che non è il centro dello sguardo. Quando fissi, la tua attenzione è al centro del
+tasto; la barra è altrove.
+
+Tre correzioni possibili, in ordine di costo:
+
+1. **Anello attorno al tasto** che si chiude, invece di una barra interna. Il progresso diventa
+   la forma del tasto stesso: nessun elemento da cercare. Costo: una `Shape` con `trim`.
+2. **Riempimento dal basso** del tasto, come un contagocce. Sempre centrato, sempre grande.
+3. **Solo il punto finale**: nessuna barra, il tasto cambia colore quando manca meno di 0,2 s.
+   Meno informazione, zero distrazione.
+
+Consiglio la 1: è l'unica che comunica "quanto manca" senza spostare l'attenzione dal centro.
+
+### Cosa manca del tutto
+
+| Cosa | Perché serve | Costo |
+|---|---|---|
+| **Cronometro per parola** visibile | oggi il tempo per parola esiste solo nei log | 1 h |
+| **Indicatore "il prossimo tasto è pronto"** | dopo una selezione non si sa se lo sguardo è stato rilevato | 2 h |
+| **Anteprima della parola che si sta componendo** | i gruppi pendenti sono una stringa `"abc · def"`, non la parola | 3 h |
+| **Storico visibile delle ultime 3 scelte** | per capire cosa ha sbagliato senza tornare indietro | 2 h |
+
+### Cosa toglierei
+
+- Il badge `S1 RAPIDO / S2 PRECISO`: comunica un'architettura interna, non un beneficio. Nessun
+  utente decide in base a quello.
+- Il secondo cerchio piccolo dentro ogni tasto: ridondante con il bordo colorato.
+- Le tre sottigliezze `SNAP 82%` / `Tasto N` / `0.58 s`: sono per me, non per l'utente. Vanno
+  spostate nella diagnostica.
+
+---
+
+## 3. Feature: cosa vale costruire, in ordine
+
+### 3.1 Composizione a due velocità (già abbozzata, da finire)
+
+La tastiera a gruppi costa 4-7 fissazioni per lettera. Con 21 punti e 12 campioni la
+calibrazione è più precisa, quindi il layout compatto diventa più affidabile: 9 tasti grandi
+invece di 4+4+gruppo.
+
+Misura da fare: fissazioni per parola nei due layout sulla stessa frase, prima e dopo la
+calibrazione a 21 punti.
+
+### 3.2 Dettatura come canale affiancato
+
+Apple Speech, on-device, già disponibile. Non sostituisce lo sguardo: lo affianca. Un tasto
+"Dettatura" che ascolta 5 secondi e mette il testo nella bozza, dove Correggi funziona già.
+
+Perché vale: se la voce funziona, il costo per parola crolla. Se non funziona (afasia, tracheo,
+ambiente rumoroso), non hai perso niente perché lo sguardo resta.
+
+Costo: 1 giorno. Rischio: il permesso microfono e la privacy di un canale audio.
+
+### 3.3 Blink come conferma rapida
+
+I landmark danno già l'apertura palpebrale (la uso come 12ª feature). Un blink di 300 ms
+sostenuto può valere "conferma" o "annulla" senza muovere lo sguardo.
+
+Perché vale: elimina un viaggio verso il tasto Correggi nei casi frequenti.
+
+Rischio misurato: la persona con tremore ha fatto 24 blink involontari in 5 minuti da affaticata.
+Servirebbe una soglia adattata **per utente**, che è esattamente ciò che `PersonalModel` sa fare.
+
+Costo: 2 giorni. Consiglio: dopo aver misurato i blink reali dalla prova guidata.
+
+### 3.4 Correzione a due candidati
+
+Dopo una parola sbagliata, invece di ripercorrere i gruppi: "intendevi *casa* o *cava*?" con due
+tasti. Il lessico sa già quali parole erano plausibili.
+
+Costo: mezza giornata. È la feature con il miglior rapporto valore/rischio dopo la calibrazione.
+
+---
+
+## 4. Cosa ho scartato e perché
+
+| Idea | Motivo |
+|---|---|
+| Mesh 3D della profondità da camera singola | serve δz ≤ 12 mm; la depth monoculare dà 30 mm. Già verificato. |
+| Compensare la latenza spostando il puntatore | misurato: sbaglia più spesso di quanto indovini |
+| Snap più aggressivo | a 0,82 il puntatore non salta più; alzarlo riporta il problema |
+| Sessioni multiple di calibrazione mediate | serve una media pesata con verifica, non più punti |
+| Laya come tracker oculare | non lo è: è un modello di decisioni |
+| Generazione di testo libero | un errore in un ausilio comunicativo non è correggibile dall'utente |
+
+---
+
+## Ordine proposto
+
+1. **Calibrazione a 21 punti** (mezza giornata) — il guadagno misurato più grande
+2. **Anello di progresso sul tasto** (2 h) — il difetto UX più probabile
+3. **Correzione a due candidati** (mezza giornata)
+4. **Ripulire la barra superiore** (1 h)
+5. **Dettatura affiancata** (1 giorno) — solo dopo la prova guidata
+6. **Blink** (2 giorni) — solo con i dati reali dei falsi positivi
