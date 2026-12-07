@@ -56,6 +56,7 @@ extension Model {
         recheckingSavedCalibration = checkingSavedCalibration
         driftAnchor = 0
         firstAnchorSamples.removeAll()
+        driftAnchors.removeAll()
         calibrating = true
         showDriftTarget(0)
         driftTimeout = Task { [weak self] in
@@ -66,7 +67,7 @@ extension Model {
 
     private func showDriftTarget(_ index: Int) {
         target = DriftCheck.targets[index]
-        calibrationMessage = "Controllo deriva \(index + 1)/2 • guarda il punto"
+        calibrationMessage = "Controllo deriva \(index + 1)/\(DriftCheck.targets.count) • guarda il punto"
     }
 
     func collectDrift(_ point: Point, time: Double, anchor: Int) {
@@ -79,14 +80,18 @@ extension Model {
         guard duration >= CalibrationQuality.settleSeconds + Double(CalibrationQuality.samplesPerPoint) / 30.0 * 0.85,
               driftSamples.count >= CalibrationQuality.samplesPerPoint else { return }
         calibrationProgress = 0
-        if anchor == 0 {
-            firstAnchorSamples = driftSamples
-            driftSamples.removeAll(keepingCapacity: true)
-            stageStart = nil
-            driftAnchor = 1
-            showDriftTarget(1)
+        // Three points: the third witnesses the first two, so a single bad fixation is
+        // detected instead of being averaged into the correction.
+        driftAnchors.append(driftSamples)
+        driftSamples.removeAll(keepingCapacity: true)
+        stageStart = nil
+        if driftAnchor! + 1 < DriftCheck.targets.count {
+            driftAnchor! += 1
+            showDriftTarget(driftAnchor!)
         } else {
-            finishDriftCheck(DriftCheck.correction(first: firstAnchorSamples, second: driftSamples))
+            finishDriftCheck(DriftCheck.correction(first: driftAnchors[0],
+                                                   second: driftAnchors[1],
+                                                   witness: driftAnchors[2]))
         }
     }
 
@@ -223,6 +228,10 @@ extension Model {
         // end and every frame was rejected as "head moved" — a silent, total tracking failure.
         let featureCount = rows.first?.0.count ?? FeatureLayout.count
         baseline = (0..<featureCount).map { i in rows.map { $0.0[i] }.reduce(0, +) / Double(rows.count) }
+        // Keep the fitted points: an online update is only accepted if it does not worsen the
+        // mapping on them. Stored after the fit so they are the points that produced it.
+        anchorPoints = rows.map { (features: $0.0, target: $0.1) }
+        online.reset()
         guard baseline.count == FeatureLayout.count else {
             DiagnosticLog.shared.error(.calibration, "baseline_shape",
                                        ["got": baseline.count, "expected": FeatureLayout.count])

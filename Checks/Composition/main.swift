@@ -453,8 +453,9 @@ private func checkSimulatedGaze(_ model: Model) {
     precondition(!model.calibrating && model.page == "root")
     model.beginDriftCheck(checkingSavedCalibration: true)
     for _ in 0..<90 where model.driftAnchor == 0 { frame(DriftCheck.targets[0]) }
-    precondition(model.driftAnchor == 1)
-    hold(DriftCheck.targets[0], frames: 72)
+    precondition(model.driftAnchor == 1, "the second anchor follows the first")
+    // Stay on the wrong target for the remaining anchors: the witness must reject the result.
+    hold(DriftCheck.targets[0], frames: 400)
     precondition(model.calibrating && model.driftAnchor == nil &&
                  model.status.contains("Avvio quella completa"),
                  "A failed saved-calibration check must fall back to full calibration")

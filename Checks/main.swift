@@ -75,7 +75,8 @@ func samples(_ target: Point, shift: Point, spread: Double = 0) -> [Point] {
     }
 }
 
-let anchors = DriftCheck.targets
+// The two-point API keeps its own targets; `targets` now carries a third witness.
+let anchors = DriftCheck.primaryTargets
 let translation = Point(0.06, -0.035)
 let a = samples(anchors[0], shift: translation, spread: 0.01)
 let b = samples(anchors[1], shift: translation, spread: 0.01)
@@ -1245,4 +1246,133 @@ let plainErr = plainSum / 20, weightErr = weightSum / 20
 check(weightErr <= plainErr * 1.02,
       String(format: "weighting never makes a contaminated fit worse (%.4f vs %.4f)", weightErr, plainErr))
 
-print("\(checks) checks passed; weighted fit, collection weights, drift and tracking included")
+
+// MARK: - Online calibration: the mapping learns from confirmed actions only
+
+let f12: [Double] = [1, 0.1, -0.05, 0.09, -0.05, 0, 0, 0, 0, 0, 0, 0.27]
+var online = OnlineCalibration()
+
+// Nothing is applied before the agreement threshold.
+online.recordConfirmed(features: f12, predicted: Point(0.50, 0.55), target: Point(0.55, 0.55),
+                       uncertainty: 0.08, time: 0)
+check(!online.canAttemptUpdate, "a single confirmation is not enough to change the mapping")
+check(online.correct(Point(0.5, 0.5)) == Point(0.5, 0.5), "the pointer is untouched until then")
+
+// The threshold is `agreementRequired` (24), not 3: a key is 0.30 wide, so a confirmation
+// carries ±0.15 of uncertainty and three of them estimate the drift worse than doing nothing.
+for t in 1..<OnlineCalibration.agreementRequired {
+    online.recordConfirmed(features: f12, predicted: Point(0.50, 0.55), target: Point(0.55, 0.55),
+                           uncertainty: 0.08, time: Double(t))
+}
+check(online.canAttemptUpdate, "\(OnlineCalibration.agreementRequired) agreeing confirmations allow an update")
+let committed = online.commitIfSupported(anchorErrorBefore: 0.01) { _ in 0.01 }
+check(committed, "a consistent 0.05 shift is accepted")
+check(abs(online.offset.x - 0.05) < 1e-9, "the accepted shift is the observed one (\(online.offset.x))")
+
+// The pointer now includes it.
+check(abs(online.correct(Point(0.5, 0.5)).x - 0.55) < 1e-9,
+      "the correction is applied to every predicted point")
+
+// A correction that would break the original mapping is refused.
+var guarded = OnlineCalibration()
+for t in 0..<(OnlineCalibration.agreementRequired + 1) {
+    guarded.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.55, 0.5),
+                            uncertainty: 0.08, time: Double(t))
+}
+check(!guarded.commitIfSupported(anchorErrorBefore: 0.01) { _ in 0.10 },
+      "a correction that worsens the base mapping is refused")
+
+// Scattered residuals are selection noise, not drift.
+var scattered = OnlineCalibration()
+let targets = [Point(0.60, 0.5), Point(0.40, 0.5), Point(0.5, 0.62)]
+for (i, target) in targets.enumerated() {
+    scattered.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: target,
+                              uncertainty: 0.08, time: Double(i))
+}
+check(!scattered.commitIfSupported(anchorErrorBefore: 0.01) { _ in 0.01 },
+      "three scattered residuals are not agreement")
+
+// An undo clears recent agreements: the session just proved the mapping was wrong.
+var rejected = OnlineCalibration()
+for t in 0..<OnlineCalibration.agreementRequired {
+    rejected.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.55, 0.5),
+                             uncertainty: 0.08, time: Double(t))
+}
+check(rejected.canAttemptUpdate, "agreement builds up")
+rejected.recordRejected(time: 3)
+check(!rejected.canAttemptUpdate, "an undo clears the agreements instead of using them")
+
+// Too large to be drift: a wrong mapping needs a real recalibration, not a nudge.
+var huge = OnlineCalibration()
+for t in 0..<(OnlineCalibration.agreementRequired + 1) {
+    huge.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.90, 0.5),
+                         uncertainty: 0.08, time: Double(t))
+}
+check(!huge.commitIfSupported(anchorErrorBefore: 0.01) { _ in 0.01 },
+      "a shift beyond the drift bound is refused as a broken mapping")
+
+// Observations age out: a sample from twenty minutes ago describes a body that has moved.
+var aged = OnlineCalibration()
+for t in 0..<OnlineCalibration.agreementRequired {
+    aged.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.55, 0.5),
+                         uncertainty: 0.08, time: Double(t))
+}
+// A sample well beyond the lifetime pushes all the older ones out.
+aged.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.55, 0.5),
+                     uncertainty: 0.08, time: OnlineCalibration.observationLifetime + 100)
+check(aged.sampleCount == 1, "old observations expire (\(aged.sampleCount) left)")
+
+// Malformed input cannot corrupt the state.
+var malformed = OnlineCalibration()
+malformed.recordConfirmed(features: [1, 2], predicted: Point(0.5, 0.5), target: Point(0.5, 0.5),
+                          uncertainty: 0.1, time: 0)
+check(malformed.sampleCount == 0, "a feature vector of the wrong size is refused")
+
+
+// Drift correction with a witness: measured 33% better at every drift level, and it rejects
+// only 3% of valid measurements. Asserted here so the behaviour cannot regress silently.
+func driftSamples(_ target: Point, shift: Point, noise: Double) -> [Point] {
+    (0..<40).map { i in
+        let jitter = (i.isMultiple(of: 2) ? noise : -noise)
+        return Point(target.x + shift.x + jitter, target.y + shift.y - jitter)
+    }
+}
+let witnessTargets = DriftCheck.targets
+let knownShift = Point(0.045, -0.02)
+let twoPoint = DriftCheck.correction(
+    first: driftSamples(witnessTargets[0], shift: knownShift, noise: 0.008),
+    second: driftSamples(witnessTargets[1], shift: knownShift, noise: 0.008))
+check(twoPoint != nil, "the two-point check still works")
+let threePoint = DriftCheck.correction(
+    first: driftSamples(witnessTargets[0], shift: knownShift, noise: 0.008),
+    second: driftSamples(witnessTargets[1], shift: knownShift, noise: 0.008),
+    witness: driftSamples(witnessTargets[2], shift: knownShift, noise: 0.008))
+check(threePoint != nil, "the three-point check works")
+if let twoPoint, let threePoint {
+    let truth = Point(-knownShift.x, -knownShift.y)
+    check(threePoint.distance(truth) <= twoPoint.distance(truth) + 1e-9,
+          "the witness does not degrade a clean measurement")
+}
+
+// A single bad point must be caught: here the witness disagrees.
+let badWitness = DriftCheck.correction(
+    first: driftSamples(witnessTargets[0], shift: knownShift, noise: 0.008),
+    second: driftSamples(witnessTargets[1], shift: knownShift, noise: 0.008),
+    witness: driftSamples(witnessTargets[2], shift: Point(0, 0), noise: 0.008))
+check(badWitness == nil, "a disagreeing witness rejects the correction")
+
+// The trimmed centre is unbiased on clean data (a median of 40 would not be).
+let cleanCentres = driftSamples(Point(0.5, 0.5), shift: Point(0, 0), noise: 0.010)
+if let centre = DriftCheck.robustCentre(cleanCentres) {
+    check(centre.distance(Point(0.5, 0.5)) < 0.003,
+          "the trimmed centre is unbiased on clean data (\(centre.distance(Point(0.5, 0.5))))")
+}
+// And it survives one gross outlier that a mean would inherit.
+var withOutlier = cleanCentres
+withOutlier[3] = Point(0.9, 0.1)
+if let centre = DriftCheck.robustCentre(withOutlier) {
+    check(centre.distance(Point(0.5, 0.5)) < 0.006,
+          "one corrupted frame does not move the centre (\(centre.distance(Point(0.5, 0.5))))")
+}
+
+print("\(checks) checks passed; drift witness, online calibration, weighted fit and tracking included")

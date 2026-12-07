@@ -244,12 +244,22 @@ struct Tile: Identifiable {
     var baseline = [Double]()
     /// Per-point trust from collection spread; feeds the robust fit.
     var rowWeights = [Double]()
+    /// The calibration points kept for the transactional guard: an online update must not make
+    /// the base mapping worse on the points it was fitted from.
+    var anchorPoints: [(features: [Double], target: Point)] = []
+    /// Learns the mapping from confirmed selections. See OnlineCalibration.
+    var online = OnlineCalibration()
+    /// Whether the online correction is used. Off by default: it changes behaviour over time,
+    /// and that must be a choice.
+    @Published private(set) var onlineCalibrationEnabled = false
     var calibrationRetry: Task<Void, Never>?
     var compactVerificationDeadline: Double?
     var recheckingSavedCalibration = false
     var driftTimeout: Task<Void, Never>?
     var driftAnchor: Int?
     var driftSamples: [Point] = []
+    /// Samples for each drift anchor in turn; three anchors are needed for the witness check.
+    var driftAnchors: [[Point]] = []
     var firstAnchorSamples: [Point] = []
     var driftOffset = Point(0, 0)
     var recent = [Point](), lastValid = 0.0, lastSample = 0.0, timer: Timer?, started = false
@@ -515,7 +525,46 @@ struct Tile: Identifiable {
     /// rate" into a measurement instead of a guess.
     func noteCorrection() {
         qualityTracker.recordCorrection()
+        // The user rejected the last selection, so the samples gathered recently describe a
+        // state that produced an error. They are dropped, not used as a negative correction.
+        online.recordRejected(time: ProcessInfo.processInfo.systemUptime)
         stats.log("selection_corrected", ["tremor": round(tremor * 10000) / 10000])
+    }
+
+    /// Records a confirmed selection for the online calibration, and commits an update when
+    /// enough observations agree.
+    private func recordOnlineObservation(tile: Int, features: [Double], predicted: Point,
+                                         uncertainty: Double, time: Double) {
+        guard onlineCalibrationEnabled, isReady, !calibrating else { return }
+        guard tiles.indices.contains(tile) else { return }
+        let region = regions.indices.contains(tile) ? regions[tile] : nil
+        guard let region else { return }
+        let centre = Point(region.x + region.w / 2, region.y + region.h / 2)
+        online.recordConfirmed(features: features, predicted: predicted, target: centre,
+                               uncertainty: uncertainty, time: time)
+        guard online.canAttemptUpdate else { return }
+
+        let before = anchorError(withOffset: Point(0, 0))
+        let committed = online.commitIfSupported(
+            anchorErrorBefore: before,
+            anchorErrorAfter: { candidate in self.anchorError(withOffset: candidate) })
+        if committed {
+            status = "Mappatura corretta dalle tue conferme: \(online.summary)"
+            DiagnosticLog.shared.info(.calibration, "online_calibration_committed",
+                                      ["offset_x": online.offset.x, "offset_y": online.offset.y,
+                                       "samples": online.sampleCount])
+        }
+    }
+
+    /// Fit error on the original calibration points after adding `offset` to the mapping.
+    private func anchorError(withOffset offset: Point) -> Double {
+        guard !anchorPoints.isEmpty else { return calibration.error }
+        let total = anchorPoints.reduce(0.0) { sum, anchor in
+            guard let predicted = calibration.predict(anchor.features) else { return sum + 1 }
+            let corrected = Point(predicted.x + offset.x, predicted.y + offset.y)
+            return sum + pow(corrected.distance(anchor.target), 2)
+        }
+        return sqrt(total / Double(anchorPoints.count))
     }
 
     /// Adjusts how firmly the magnet holds a key, *in memory only*.
@@ -739,7 +788,9 @@ struct Tile: Identifiable {
             if calibrationRetry == nil { collect(o) }
             return
         }
-        guard let raw = calibration.predict(o.features) else { return }
+        guard let predicted = calibration.predict(o.features) else { return }
+        // The online correction is a translation learned from the user's confirmed selections.
+        let raw = online.correct(predicted)
         // Compare exactly the pose columns, by index. `suffix(6)` started including the eyelid
         // when that feature was appended, so a face that merely looked down was rejected as
         // "head moved": the guard has to name the columns it means.
@@ -875,6 +926,10 @@ struct Tile: Identifiable {
             lastSelectionTime = o.time
             qualityTracker.recordSelection(at: o.time, confirmed: true)
             personal.observeDwell(duration)
+            recordOnlineObservation(tile: tile, features: o.features, predicted: p,
+                                    uncertainty: regionList.indices.contains(tile)
+                                        ? min(regionList[tile].w, regionList[tile].h) / 2 : 0.09,
+                                    time: o.time)
             lastSelectionRegion = regionList.indices.contains(tile) ? regionList[tile] : nil
             // A selected tile does not establish where the user meant to look.
             // Only the explicit two-point check may alter the drift offset.

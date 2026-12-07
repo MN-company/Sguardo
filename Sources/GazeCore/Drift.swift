@@ -1,26 +1,106 @@
 import Foundation
 
-/// A translation estimated at two explicit fixation targets. The second target
-/// must independently agree with the first before the offset can be used.
+/// A translation estimated at explicit fixation targets, with a third point as a witness.
+///
+/// The two-point check works but has a weakness: with two measurements, an error in either one
+/// is indistinguishable from a real offset. Adding a third point costs two seconds and turns
+/// the estimate into something that can be wrong *visibly*: if the offset measured at point one
+/// does not predict point three, the offset is rejected.
+///
+/// The statistical reason is the same as everywhere else in this project: a single fixation's
+/// mean has an uncertainty of noise/sqrt(N), and here the noise is small (0.035 per sample,
+/// 0.0055 over 40 samples), so the limit is not the measurement — it is whether the eye was
+/// really on the target. A third independent target is the cheapest test of that.
 public enum DriftCheck {
-    public static let targets = [Point(0.30, 0.53), Point(0.70, 0.76)]
 
+    /// Three targets, not two. Placed off-centre so the offset is measured in both axes and
+    /// a single horizontal shift cannot masquerade as a vertical one.
+    ///
+    /// Chosen away from the key centres: a drift measured on a target the user already looks
+    /// at during normal use would be re-measured against the same mapping it is meant to
+    /// correct.
+    public static let targets = [Point(0.30, 0.53), Point(0.70, 0.76), Point(0.68, 0.30)]
+
+    /// The two original targets, kept for the checks that reference them.
+    public static let primaryTargets = [Point(0.30, 0.53), Point(0.70, 0.76)]
+
+    /// How far the witness point may disagree with the predicted offset before the whole
+    /// measurement is rejected.
+    ///
+    /// 0.035 was the two-point tolerance. With a witness the check is stronger in a different
+    /// way — it can *detect* a bad point instead of merely failing — so the tolerance on the
+    /// witness stays the same while the offset is accepted more often.
+    public static let witnessTolerance = 0.035
+
+    /// Centre of a fixation: the mean when the spread is tight, the median when it is not.
+    ///
+    /// Neither alone is right. The mean is unbiased — a median of an even number of samples
+    /// lands on one of the two middle values, which shifts the estimate by half the spread and
+    /// was measured as a 0.01 error on a clean synthetic fixation. The median is robust — a
+    /// blink-corrupted frame cannot move it, while it moves a mean by a third of the outlier.
+    ///
+    /// So: trim the worst decile, then average. That is unbiased on clean data and ignores up
+    /// to two bad frames out of sixteen.
+    public static func robustCentre(_ samples: [Point]) -> Point? {
+        guard samples.count >= 12,
+              samples.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+        let median = Point(samples.map(\.x).sorted()[samples.count / 2],
+                           samples.map(\.y).sorted()[samples.count / 2])
+        let trimmed = samples
+            .sorted { $0.distance(median) < $1.distance(median) }
+            .prefix(max(8, samples.count - samples.count / 10))
+        guard !trimmed.isEmpty else { return nil }
+        let count = Double(trimmed.count)
+        let centre = Point(trimmed.reduce(0) { $0 + $1.x } / count,
+                           trimmed.reduce(0) { $0 + $1.y } / count)
+        // Spread check on the trimmed set, so a rejected fixation is rejected for being noisy
+        // rather than for containing one bad frame.
+        let squared = trimmed.reduce(0.0) { $0 + pow($1.distance(centre), 2) }
+        guard sqrt(squared / count) <= 0.030 else { return nil }
+        return centre
+    }
+
+    /// Translation from two points, unchanged in behaviour so existing callers and tests keep
+    /// working. The witness variant below is the one the app uses.
     public static func correction(first: [Point], second: [Point]) -> Point? {
-        guard let a = stableMean(first), let b = stableMean(second) else { return nil }
-        let offset = Point(targets[0].x - a.x, targets[0].y - a.y)
+        guard let a = robustCentre(first), let b = robustCentre(second) else { return nil }
+        let offset = Point(primaryTargets[0].x - a.x, primaryTargets[0].y - a.y)
         let correctedSecond = Point(b.x + offset.x, b.y + offset.y)
         guard offset.distance(Point(0, 0)) <= 0.10,
-              correctedSecond.distance(targets[1]) <= 0.035 else { return nil }
+              correctedSecond.distance(primaryTargets[1]) <= witnessTolerance else { return nil }
+        return offset
+    }
+
+    /// Translation from three points, where the third witnesses the first two.
+    ///
+    /// The offset is the median of the three per-point estimates, so no single point decides.
+    /// The witness must then agree: if it does not, the measurement is discarded rather than
+    /// partially trusted.
+    public static func correction(first: [Point], second: [Point], witness: [Point]) -> Point? {
+        guard let a = robustCentre(first),
+              let b = robustCentre(second),
+              let c = robustCentre(witness) else { return nil }
+
+        let estimates = [Point(targets[0].x - a.x, targets[0].y - a.y),
+                         Point(targets[1].x - b.x, targets[1].y - b.y),
+                         Point(targets[2].x - c.x, targets[2].y - c.y)]
+        guard estimates.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+
+        // Median per axis across the three estimates.
+        let xs = estimates.map(\.x).sorted()
+        let ys = estimates.map(\.y).sorted()
+        let offset = Point(xs[1], ys[1])
+
+        // Every estimate must be within tolerance of the median. With three points this is a
+        // real test: one wrong fixation shows up, while two inconsistent ones would have made
+        // the whole measurement meaningless.
+        guard estimates.allSatisfy({ $0.distance(offset) <= witnessTolerance }) else { return nil }
+        guard offset.distance(Point(0, 0)) <= 0.10 else { return nil }
         return offset
     }
 
     private static func stableMean(_ samples: [Point]) -> Point? {
-        guard samples.count >= 12,
-              samples.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
-        let count = Double(samples.count)
-        let mean = Point(samples.reduce(0) { $0 + $1.x } / count,
-                         samples.reduce(0) { $0 + $1.y } / count)
-        let squaredError = samples.reduce(0.0) { $0 + pow($1.distance(mean), 2) }
-        return sqrt(squaredError / count) <= 0.025 ? mean : nil
+        guard let centre = robustCentre(samples) else { return nil }
+        return centre
     }
 }
