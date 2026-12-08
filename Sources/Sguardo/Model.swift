@@ -973,8 +973,14 @@ struct Tile: Identifiable {
         systemOneFast = decision.isFastPath
         let duration = sessionQualityAdvice(duration: decision.dwellDuration, now: o.time)
         dwellDuration = duration
+        // While locked, a longer fixation on the tile arms the keyboard, so the eyes never
+        // have to travel to the neutral strip. `accepted` already requires the same
+        // probability, settling and readiness a normal selection needs, so the longer hold is
+        // the only extra cost — and it only applies to a tile the user is really looking at.
+        let armingDuration = dwell.locked ? duration * Dwell.armingMultiplier : nil
         if let action = dwell.update(id, time: o.time, duration: duration,
-                                     released: released, neutral: neutral), let tile = Int(action) {
+                                     released: released, neutral: neutral,
+                                     armingDuration: armingDuration), let tile = Int(action) {
             lastSelectedTile = tile
             lastSelectionPoint = p
             lastSelectionTime = o.time

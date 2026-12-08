@@ -338,9 +338,11 @@ struct Board: View {
         if model.screenReplyStage == .reading {
             return "Leggo lo schermo e preparo una risposta…"
         }
-        if model.isPaused { return "In pausa · premi Ctrl + < o fissa Riprendi" }
+        if model.isPaused { return "In pausa · tieni lo sguardo su Riprendi per un secondo" }
         if model.isDwellLocked {
-            return "SBLOCCO · guarda nella zona neutra in alto (circa ¼ di secondo)"
+            // The old text sent the eyes to the top of the screen. It no longer has to: holding
+            // a tile arms the keyboard. Say the cheaper thing first, the strip second.
+            return "SBLOCCO · tieni lo sguardo su un tasto per circa un secondo"
         }
         return "PRONTO · fissa il punto al centro di un riquadro"
     }

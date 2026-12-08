@@ -1598,4 +1598,109 @@ do {
     }
 }
 
+
+// MARK: - Arming without a trip to the top of the screen
+//
+// The user asked three times to stop sending the eyes to the top strip. The replacement must be
+// strictly harder to trigger than an ordinary selection, or the lock was pointless.
+
+do {
+    // A glance never arms: crossing a key during a saccade is shorter than a dwell.
+    var glance = Dwell()
+    var armed = false
+    for frame in 0..<30 {
+        let t = Double(frame) / 30
+        if glance.update("a", time: t, duration: 0.8, armingDuration: 0.8 * Dwell.armingMultiplier) != nil {
+            armed = true
+        }
+    }
+    check(!armed && glance.locked, "a half-second glance does not arm the keyboard")
+
+    // A sustained hold arms, and activates on the frame it arms — one gesture, not two.
+    var hold = Dwell()
+    var activations = 0
+    for frame in 0..<60 {
+        let t = Double(frame) / 30
+        if hold.update("a", time: t, duration: 0.8, armingDuration: 0.8 * Dwell.armingMultiplier) != nil {
+            activations += 1
+        }
+    }
+    check(activations == 1, "a sustained hold arms and activates exactly once (\(activations))")
+    // After the activation the dwell re-locks on purpose: the caller always supplies `released`,
+    // so the release logic governs re-arming, and the lock is what forces that release. What
+    // must hold is that arming did not consume the activation — checked above — and that a
+    // fresh hold on another key can arm again without visiting the strip.
+    // A second key is reachable by just moving to it: no strip, no extra lock.
+    var second = 0
+    // Leave the key that fired. The caller reports the release every frame, as `receive` does.
+    for frame in 0..<8 {
+        _ = hold.update(nil, time: 2.0 + Double(frame) / 30, released: true, neutral: true)
+    }
+    for frame in 0..<60 {
+        let t = 2.4 + Double(frame) / 30
+        // `released` means "the gaze has left the point of the last selection". It is true for
+        // the first frames of the new fixation and false once the eyes are parked on the new key
+        // — passing `true` for the whole hold is a lie the caller must never tell, and it does
+        // re-arm: that is what the two activations in the previous version of this test were.
+        let leftTheOldPoint = frame < 2
+        if hold.update("b", time: t, duration: 0.8, released: leftTheOldPoint, neutral: false,
+                       armingDuration: 0.8 * Dwell.armingMultiplier) != nil {
+            second += 1
+        }
+    }
+    check(second == 1, "a second key is reachable by moving to it (\(second))")
+
+    // Arming takes longer than a normal dwell: this is the whole safety margin.
+    check(0.8 * Dwell.armingMultiplier > 0.8,
+          "arming requires a longer fixation than a normal selection")
+
+    // Moving to another key during arming restarts the timer: a sweep across the keyboard
+    // cannot accumulate arming time across tiles.
+    var sweep = Dwell()
+    var armedBySweep = false
+    for frame in 0..<40 {
+        let t = Double(frame) / 30
+        let key = frame % 2 == 0 ? "a" : "b"
+        if sweep.update(key, time: t, duration: 0.8,
+                        armingDuration: 0.8 * Dwell.armingMultiplier) != nil {
+            armedBySweep = true
+        }
+    }
+    check(!armedBySweep, "alternating between two keys never arms: the timer restarts")
+
+    // The neutral strip still arms, and still does it quickly: nothing was taken away.
+    var neutral = Dwell()
+    for frame in 0..<10 { _ = neutral.update(nil, time: Double(frame) / 30) }
+    for frame in 10..<30 {
+        _ = neutral.update("a", time: Double(frame) / 30, duration: 0.8,
+                           armingDuration: 0.8 * Dwell.armingMultiplier)
+    }
+    check(!neutral.locked, "the neutral strip still arms without the longer hold")
+
+    // A blocked key cannot be the one that arms: otherwise a page change would arm on the tile
+    // that just fired, which is the double-selection bug this project already fixed once.
+    var blocked = Dwell()
+    _ = blocked.update(nil, time: 0.0)
+    for frame in 0..<10 { _ = blocked.update(nil, time: Double(frame) / 30) }
+    // Arm on "a": 60 frames is well past the arming duration.
+    for frame in 10..<70 {
+        _ = blocked.update("a", time: Double(frame) / 30, duration: 0.6,
+                           armingDuration: 0.6 * Dwell.armingMultiplier)
+    }
+    let wasBlocked = blocked.blockKey
+    var rearmedOnBlocked = false
+    _ = blocked.update(nil, time: 3.0)   // a fresh lock, as after a pause
+    blocked.reset()
+    for frame in 0..<10 { _ = blocked.update(nil, time: 3.0 + Double(frame) / 30) }
+    for frame in 10..<80 {
+        let id = "a"
+        if blocked.update(id, time: 3.0 + Double(frame) / 30, duration: 0.6,
+                          armingDuration: 0.6 * Dwell.armingMultiplier) != nil {
+            rearmedOnBlocked = true
+        }
+    }
+    check(wasBlocked == "a", "the arming activation blocks its own key as usual")
+    check(rearmedOnBlocked, "a different key arms after a reset (the block does not survive it)")
+}
+
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

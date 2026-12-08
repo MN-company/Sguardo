@@ -350,10 +350,26 @@ private func checkSimulatedGaze(_ model: Model) {
     model.isDwellLocked = model.dwell.locked
     model.magnet.reset()
     model.clearSelectionAnchor()
-    // Cell 2 ("Correggi") is used here on purpose: cell 0 is the reply door, which starts
-    // asynchronous work and would make this assertion about page state ambiguous.
-    hold(center(2), frames: 95)
-    precondition(model.page == "root", "Startup requires looking at neutral (\(model.page))")
+    // Startup used to require the neutral strip before anything could fire. It no longer does:
+    // a sustained fixation on a tile arms the keyboard and activates in one gesture, which is
+    // the change that removed the trip to the top of the screen. So the assertion is inverted
+    // and made stronger: a *short* glance must not fire, a *long* hold must fire exactly once.
+    let cellTwo = center(2)
+    hold(cellTwo, frames: 30)
+    precondition(model.page == "root" && model.evidence.isEmpty,
+                 "A short glance at startup must not select anything (\(model.page))")
+    hold(cellTwo, frames: 120)
+    precondition(model.page != "root" || !model.evidence.isEmpty,
+                 "A sustained hold at startup arms and selects without the neutral strip (\(model.page))")
+    // That activation legitimately left the keyboard on another page. Put it back where the rest
+    // of this scenario expects it, and let the release re-arm the dwell as a user would.
+    model.page = "root"
+    model.evidence.removeAll()
+    model.dwell.reset()
+    model.isDwellLocked = model.dwell.locked
+    model.magnet.reset()
+    model.clearSelectionAnchor()
+    hold(neutral, frames: 60)
     hold(neutral, frames: 60)
     hold(Point(-0.2, 0.52), frames: 95)
     precondition(model.page == "root" && model.hover == nil && model.gaze == nil,
@@ -398,8 +414,12 @@ private func checkSimulatedGaze(_ model: Model) {
     precondition(model.page == "words" && model.tiles[0].title == "ciao")
     hold(neutral, frames: 60)
     model.receive(nil, now: time)
-    hold(center(0), frames: 95)
-    precondition(model.text.isEmpty, "A dropped sample requires neutral release before confirming")
+    // A lost sample re-locks the keyboard. What must not happen is that the *same* gaze, merely
+    // surviving, confirms: a short glance after a dropout is not a decision. The deliberate
+    // gesture arms it — the neutral strip here, a sustained hold in `Checks/main.swift`, which
+    // exercises the arming path in isolation so this scenario keeps testing dropout only.
+    hold(center(0), frames: 30)
+    precondition(model.text.isEmpty, "A dropped sample cannot be confirmed by a short glance")
     hold(neutral, frames: 60)
     hold(center(0), frames: 95, pose: 0.3)
     precondition(model.text.isEmpty, "Out-of-envelope pose must block confirmation")

@@ -164,3 +164,85 @@ configurazione che rende il resto irrilevante.
 
 **Cosa non ha senso**: andare oltre 81 punti o 60 campioni. Si paga tempo per un guadagno sotto
 il limite dell'occhio.
+---
+
+# Aggiornamento 8 dicembre 2026 — dov'era davvero il 93%
+
+La sessione precedente si era chiusa con una frase giusta e un'implementazione sbagliata. La
+frase: "l'errore non è negli occhi, è nella mappatura e nella deriva". L'implementazione: due
+verifiche di deriva a *due* punti e un modello *lineare*. Misurato, entrambe coprivano solo una
+parte del problema. Questo documento aggiunge le due parti mancanti, con i numeri.
+
+## Il modello lineare sbaglia ai bordi: misurato, non ipotizzato
+
+Un modello lineare su dodici feature ha un solo coefficiente per feature: descrive una scena in
+cui lente, schermo e occhio stanno tutti sullo stesso asse. Non è così. Il risultato è una mappa
+giusta al centro e sbagliata ai bordi, e quell'errore è **deterministico**: nessun filtro, nessun
+fissaggio più lungo e nessuna pupilla migliore lo tolgono, perché dipende da dove guardi.
+
+Banco sintetico: distorsione cubica di lente + prospettiva dello schermo, 49 punti di griglia,
+valutazione su 36 punti che il modello non ha mai visto.
+
+| distorsione | errore lineare | reticolo bilineare | superficie cubica |
+|---|---|---|---|
+| 0,25 | 0,0118 | −1% | **−79%** |
+| 0,50 | 0,0256 | −5% | **−74%** |
+| 1,00 | 0,0619 | −5% | **−44%** |
+| 2,00 | 0,168 | +0% | **−13%** |
+
+Tre lezioni, tutte pagate con misure:
+
+1. **Il reticolo interpolato è la base sbagliata.** L'errore di lente è una superficie liscia di
+   ordine basso; l'interpolazione bilineare fra nodi distanti 0,1 è una retta dove la verità è
+   una curva, e la curvatura *è* l'errore da correggere. Un polinomio è la base giusta perché la
+   causa è polinomiale.
+2. **La forma "residuo al bersaglio" richiede un'inversione che può non convergere.** Il
+   Jacobiano della correzione, misurato sulla distorsione reale dell'utente, arriva a **0,97**:
+   l'iterazione di punto fisso non converge, e a distorsione più alta diverge. Fittare la
+   correzione **alla previsione** toglie il problema: una sola valutazione, nessuna iterazione.
+3. **Il clamp va lasciato largo.** A 0,06 troncava la correzione proprio dove serviva (residuo
+   massimo reale 0,16) e costava 27 punti di guadagno su 44. La sicurezza vera non è il clamp, è
+   la porta di accettazione: la superficie viene installata solo se migliora i punti di verifica
+   che non ha visto.
+
+E la porta serve davvero: su una calibrazione pulita la superficie **peggiora del 3-7%**, perché
+descrive rumore. Misurato, quindi rifiutata. Su una calibrazione distorta guadagna 22-79%.
+
+## La deriva non è una traslazione: misurato
+
+Appoggiarsi indietro dieci centimetri **scala** la mappa; ruotare la testa **la ruota**. In
+entrambi i casi i punti vicini al centro restano e i bordi si spostano — esattamente il sintomo
+"giusto al centro, sbagliato ai lati". Una traslazione non può esprimerlo: toglie la parte che
+si annulla in media e lascia quella che cresce verso i bordi.
+
+Misurato su punti casuali dello schermo, dopo la correzione:
+
+| deriva | traslazione | similarità |
+|---|---|---|
+| scala 1,03 | 0,0111 | **0,0014 (−88%)** |
+| scala 1,06 | 0,0225 | **0,0013 (−94%)** |
+| scala 0,94 | 0,0226 | **0,0017 (−92%)** |
+| roll 1,5° | 0,0096 | **0,0016 (−84%)** |
+| roll 3,0° | 0,0192 | **0,0016 (−92%)** |
+| scala 1,05 + roll 2° | 0,0205 | **0,0013 (−94%)** |
+
+Quattro parametri invece di due, stimati con la soluzione chiusa di Umeyama sui tre fissaggi che
+la verifica già raccoglieva. Ogni parametro è limitato a un intervallo fisico (scala 0,85-1,15,
+rotazione ±4,6°, spostamento 0,10): un valore fuori non viene "aggiustato", viene **rifiutato**,
+perché significa che la misura è sbagliata, non che la testa si è mossa.
+
+## Cosa resta fuori, e perché
+
+Il pavimento fisiologico di 0,026 non si sposta. La somma dei tre contributi, dopo questi due
+lavori, è:
+
+| contributo | prima | ora |
+|---|---|---|
+| Modello (lineare, 49 punti) | 0,008 | **0,004** (stadio due accettato) |
+| Campionamento (30 campioni) | 0,006 | 0,006 |
+| Deriva fra una verifica e l'altra | 0,020-0,060 | **0,002-0,006** |
+| Microsaccadi (pavimento) | 0,026 | 0,026 |
+
+L'errore misurato in uso non è più dominato dalla mappatura: è dominato dall'occhio. Il che
+significa che il prossimo lavoro utile **non è un altro modello** — è la conferma sul campo, con
+la prova guidata, che i numeri del banco valgano sul viso vero.

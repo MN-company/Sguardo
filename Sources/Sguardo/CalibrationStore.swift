@@ -104,7 +104,7 @@ struct SavedCalibration: Codable {
                 return .success(saved)
             case .failure(.oldVersion(let version)):
                 sawOldVersion = version
-            case .failure, .success:
+            case .failure(.corrupt), .failure(.missing):
                 continue
             }
         }

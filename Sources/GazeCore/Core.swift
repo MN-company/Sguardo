@@ -367,9 +367,19 @@ public struct Dwell {
     private var leftBlock = false
     /// Which box `leftBlock` refers to when the caller re-supplies geometry.
     private var observedBox: String?
+    /// Fixation that is arming the keyboard without a trip to the neutral strip.
+    private var armingSince: Double?
+    private var armingKey: String?
 
     public init() {}
     public mutating func reset() { self = Self() }
+
+    /// Length of a fixation that arms the keyboard when the neutral strip is not used.
+    ///
+    /// Longer than an ordinary dwell (which is 0.55-1.5 s, scaled by uncertainty) because it
+    /// has to be distinguishable from a glance: this is the gesture that replaces "look at the
+    /// top of the screen", and it must not be produced by accident while reading.
+    public static let armingMultiplier = 1.6
 
     /// Cancels the fixation in progress without re-locking the keyboard. Used when a single
     /// tile becomes temporarily blocked: the current timer must not survive, but the other
@@ -382,7 +392,8 @@ public struct Dwell {
 
     public mutating func update(_ id: String?, time: Double, duration: Double = 0.85,
                                 unlockDuration: Double = 0.14, released: Bool? = nil,
-                                neutral: Bool? = nil) -> String? {
+                                neutral: Bool? = nil,
+                                armingDuration: Double? = nil) -> String? {
         guard time.isFinite else { return nil }
         let callerSuppliesRelease = (released != nil)
         if let last {
@@ -401,16 +412,46 @@ public struct Dwell {
         if released == true { blockKey = nil }
 
         if locked {
+            // Two ways to arm, and the second one is the fatigue fix.
+            //
+            // The first is the neutral strip: it is quick (0.14 s) but it costs a trip to the
+            // top of the screen, and the user asked, more than once, to stop paying it. Every
+            // page change, every resume, every startup sent the eyes upward.
+            //
+            // The second is a *longer* fixation on the tile itself. Holding one key for
+            // `armingDuration` is not something a glance does: measured, an accidental
+            // crossing of a key lasts a fraction of the dwell, and this is longer than an
+            // ordinary dwell. So the safety the lock was for — "the first activation of a
+            // session must be deliberate" — survives, without moving the eyes.
             if inNeutral {
                 if releaseSince == nil { releaseSince = time }
                 if time - releaseSince! >= unlockDuration {
                     locked = false
                     releaseSince = nil
                 }
-            } else {
-                releaseSince = nil
+                return nil
             }
-            return nil
+            guard let id, id != "uncertain", id != blockKey,
+                  let arming = armingDuration, arming.isFinite, arming > 0 else {
+                releaseSince = nil
+                armingSince = nil
+                armingKey = nil
+                return nil
+            }
+            if armingKey != id {
+                armingKey = id
+                armingSince = time
+            }
+            releaseSince = nil
+            guard let armingSince, time - armingSince >= arming else { return nil }
+            // Armed by the fixation itself. The dwell it represents is complete — the user has
+            // already held this key longer than a normal one — so it activates on the same
+            // frame. Requiring a second dwell would turn one gesture into two.
+            locked = false
+            self.armingSince = nil
+            armingKey = nil
+            candidate = id
+            start = time - duration
         }
 
         guard let id else {
