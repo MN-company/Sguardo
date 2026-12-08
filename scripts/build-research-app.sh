@@ -30,4 +30,4 @@ codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"
 if [[ -d "$DEST" ]]; then mv "$DEST" "$STAGE/previous.app"; fi
 mv "$APP" "$DEST"
-open "$DEST"
+if [[ "${SG_NO_OPEN:-0}" != 1 ]]; then open "$DEST"; fi
