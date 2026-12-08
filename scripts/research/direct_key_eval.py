@@ -136,8 +136,68 @@ def compare_direct(x, y, geometric, basis, region, validation, dim, common):
     model, counts = fit_direct(x, y, geometric, basis, region)
     if model is None:
         return {"error": "Missing training region or invalid design", "training_fixations_by_region": counts}
-    return {"training_fixations_by_region": counts, "ridge": RIDGE,
-            "temperature": TEMPERATURE, "min_score": MIN_SCORE, "min_margin": MIN_MARGIN,
-            "time_constant_seconds": TIME_CONSTANT, "max_gap_seconds": MAX_GAP,
-            "all_frames": direct_metrics(model, validation, dim, region),
-            "paired_valid_frames": direct_metrics(model, validation, dim, region, common)}
+    result = {"training_fixations_by_region": counts, "ridge": RIDGE,
+              "temperature": TEMPERATURE, "min_score": MIN_SCORE, "min_margin": MIN_MARGIN,
+              "time_constant_seconds": TIME_CONSTANT, "max_gap_seconds": MAX_GAP,
+              "all_frames": direct_metrics(model, validation, dim, region),
+              "paired_valid_frames": direct_metrics(model, validation, dim, region, common)}
+    nonlinear, _, width2 = fit_kernel(x, y, geometric, basis, region)
+    if nonlinear is None:
+        result["kernel_rbf"] = {"error": "Insufficient or degenerate training support"}
+    else:
+        result["kernel_rbf"] = {"ridge": KERNEL_RIDGE, "width_squared": width2,
+                                "support_radius_squared_multiplier": KERNEL_SUPPORT,
+                                "all_frames": direct_metrics(nonlinear, validation, dim, region),
+                                "paired_valid_frames": direct_metrics(nonlinear, validation, dim, region, common)}
+    return result
+
+# The nonlinear alternative uses a training-only distance scale and the same
+# score and margin gate as the linear baseline. No held-out tuning.
+KERNEL_RIDGE = .05
+KERNEL_SUPPORT = 9.0
+
+
+def fit_kernel(x, y, geometric, basis, region):
+    labels = [region(p) for p in y]
+    keep = [i for i, label in enumerate(labels) if label in CLASSES]
+    counts = {c: labels.count(c) for c in CLASSES}
+    if any(n == 0 for n in counts.values()):
+        return None, counts, None
+    a = np.asarray(basis(np.asarray(x)[keep], geometric), dtype=float)
+    if a.ndim != 2 or not np.isfinite(a).all():
+        return None, counts, None
+    mean, scale = a.mean(axis=0), a.std(axis=0)
+    scale = np.where(scale > 1e-6, scale, 1.0)
+    z = (a - mean) / scale
+    with np.errstate(over="ignore", invalid="ignore"):
+        distance = np.sum((z[:, None, :] - z[None, :, :]) ** 2, axis=-1)
+    nonzero = distance[np.isfinite(distance) & (distance > 1e-12)]
+    if not nonzero.size or not np.isfinite(distance).all():
+        return None, counts, None
+    width2 = float(np.median(nonzero))
+    kernel = np.exp(-distance / (2 * width2))
+    target = np.eye(len(CLASSES))[[CLASSES.index(labels[i]) for i in keep]]
+    weights = np.array([1.0 / counts[labels[i]] for i in keep])
+    weights *= len(keep) / weights.sum()
+    try:
+        coef = np.linalg.solve(kernel + np.diag(KERNEL_RIDGE / weights), target)
+    except np.linalg.LinAlgError:
+        return None, counts, None
+    if not np.isfinite(coef).all():
+        return None, counts, None
+
+    def scores(features):
+        q = np.asarray(basis(np.asarray(features, dtype=float), geometric))
+        if q.shape != mean.shape or not np.isfinite(q).all():
+            return None
+        with np.errstate(over="ignore", invalid="ignore"):
+            d = np.sum(((q - mean) / scale - z) ** 2, axis=-1)
+        if not np.isfinite(d).all() or d.min() > KERNEL_SUPPORT * width2:
+            return None
+        logits = np.exp(-d / (2 * width2)) @ coef / TEMPERATURE
+        if not np.isfinite(logits).all():
+            return None
+        e = np.exp(logits - logits.max())
+        return e / e.sum()
+
+    return scores, counts, width2
