@@ -287,4 +287,45 @@ do {
     check(aborted.mapping == .unverified, "aborting demotes a ready mapping to unverified")
 }
 
+// MARK: - The overlay's arithmetic
+//
+// The calibration overlay derives what to show from the stage. Those are calculations, and a
+// wrong one is invisible: the user sees a plausible percentage that never reaches 100, or a
+// caption promising a stage that is not running. The values are extracted here so they can be
+// checked without a screen.
+
+do {
+    /// The real function, not a copy: `Activity.overallProgress` is what the overlay renders.
+    func overallFraction(_ stage: Activity.CalibrationStage?) -> Double? {
+        guard let stage else { return nil }
+        return Activity.calibrating(stage).overallProgress
+    }
+
+    // Monotone across the whole flow: the bar must never go backwards, or the user reads a
+    // regression as a restart.
+    var previous = 0.0
+    let journey: [Activity.CalibrationStage] = [
+        .grid(point: 0, total: 50), .grid(point: 25, total: 50), .grid(point: 49, total: 50),
+        .moving(progress: 0), .moving(progress: 1),
+        .verifying(point: 0, total: 5), .verifying(point: 4, total: 5)
+    ]
+    for stage in journey {
+        guard let value = overallFraction(stage) else {
+            check(false, "every stage of the journey has a fraction (\(stage))")
+            continue
+        }
+        check(value >= previous - 1e-9,
+              String(format: "the overall bar never goes backwards (%.3f after %.3f)", value, previous))
+        check(value >= 0 && value <= 1, String(format: "the bar stays in range (%.3f)", value))
+        previous = value
+    }
+    // Completing the verification is the top of the bar, not 85% of it: a user who sees 85% at
+    // the end thinks something is unfinished.
+    check(abs((overallFraction(.verifying(point: 5, total: 5)) ?? 0) - 1.0) < 1e-9,
+          "a finished verification reads 100%")
+    // Division by zero must not produce a number.
+    check(overallFraction(.grid(point: 0, total: 0)) == nil, "an empty grid has no fraction")
+    check(overallFraction(nil) == nil, "no stage has no fraction")
+}
+
 print("\(checks) activity-machine checks passed, including 4000 random walks")

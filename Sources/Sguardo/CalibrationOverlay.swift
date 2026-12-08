@@ -195,24 +195,7 @@ struct CalibrationOverlay: View {
         .allowsHitTesting(false)
     }
 
-    /// How far through the whole calibration the user is, across stages.
-    private var overallFraction: Double? {
-        switch model.calibrationStage {
-        case .grid(let point, let total):
-            guard total > 0 else { return nil }
-            // The grid is roughly three quarters of the work; the pass and the verification the
-            // rest. Weighted so the bar does not jump backwards between stages.
-            return 0.75 * Double(point) / Double(total)
-        case .moving(let progress):
-            return 0.75 + 0.10 * progress
-        case .verifying(let point, let total):
-            guard total > 0 else { return nil }
-            return 0.85 + 0.15 * Double(point) / Double(total)
-        case .drift(let anchor, let total):
-            guard total > 0 else { return nil }
-            return Double(anchor) / Double(total)
-        case nil:
-            return nil
-        }
-    }
+    /// How far through the whole calibration the user is. Defined on the machine, so the view
+    /// and the checks share one formula.
+    private var overallFraction: Double? { model.machine.activity.overallProgress }
 }

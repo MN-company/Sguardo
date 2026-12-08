@@ -64,6 +64,31 @@ public enum Activity: Equatable, Sendable {
         return nil
     }
 
+    /// How far through the whole calibration the user is, 0...1, or nil outside one.
+    ///
+    /// Lives here rather than in the view so there is exactly one definition of the weighting.
+    /// It is deliberately monotone: the bar must never go backwards, because a user reading a
+    /// regression understands it as "it restarted", which is the doubt this whole overlay is
+    /// built to remove. The moving phase and the verification therefore occupy the top of the
+    /// scale rather than restarting it.
+    public var overallProgress: Double? {
+        switch stage {
+        case .grid(let point, let total):
+            guard total > 0 else { return nil }
+            return 0.75 * Double(point) / Double(total)
+        case .moving(let progress):
+            return 0.75 + 0.10 * min(1, max(0, progress))
+        case .verifying(let point, let total):
+            guard total > 0 else { return nil }
+            return 0.85 + 0.15 * Double(point) / Double(total)
+        case .drift(let anchor, let total):
+            guard total > 0 else { return nil }
+            return Double(anchor) / Double(total)
+        case nil:
+            return nil
+        }
+    }
+
     /// The name used in the log and the status line.
     public var label: String {
         switch self {
