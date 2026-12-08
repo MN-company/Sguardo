@@ -31,7 +31,7 @@ extension Model {
         guard guidedActive, isReady, foreground else { cancelGuidedTest(); return }
         scienceTrial?.advance(now: now)
         guard let trial = scienceTrial else { cancelGuidedTest(); return }
-        scienceStage = trial.stage
+        if scienceStage != trial.stage { scienceStage = trial.stage }
         calibrationProgress = trial.fraction(now: now)
         if trial.stage == .finished { finishGuidedTest() }
     }

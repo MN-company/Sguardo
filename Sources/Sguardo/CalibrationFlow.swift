@@ -452,7 +452,8 @@ extension Model {
             rowPoseMeasured.append(poseMeasured)
         }
         if camera.dualTrackerRequested, !validation || residualSelectionComplete {
-            pairedCalibration.record(target: target, observations: pairedCollected, validation: validation)
+            pairedCalibration.record(target: target, observations: pairedCollected, validation: validation,
+                                     expectedFrames: collected.count)
         }
         pairedCollected.removeAll(keepingCapacity: true)
         collected = []

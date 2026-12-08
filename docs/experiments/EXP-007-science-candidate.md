@@ -1,0 +1,18 @@
+# Sguardo Science 1.1.0 — controlled comparison
+Baseline: c5cd9e41b2548af9cbf17dba8b691b1ce5b5b313 (CI #17 green). Research rationale: docs/MATH-REVIEW-II-2026-12-08.md on chatgpt/math-review-2026-12-08. 
+
+## Mathematical change
+The new time-weighted decoder uses q <- exp(-dt/.12)*q + (1-exp(-dt/.12))*p over valid consecutive observations. It is an exponential integration of geometric scores, not a calibrated Bayesian intent posterior. Constant input has an exact semigroup property; more frames do not raise confidence artificially. Current and accumulated scores still must pass .75/.25. Long gaps and layout changes require neutral before movement release, and stale release cannot rearm. The previous streaming decoder remains available and unchanged in its decision rule; neither experimental variant triggers production selections.
+
+## Controlled real-data A/B
+Calibrate using the existing v11 profile and verify. In Settings choose Confronto Science A/B, close Settings and look at the main board. The five-second introduction is followed by two eight-second reading blocks and two visits to every key, each preceded by a one-second neutral release. Four-key or nine-key geometry matches the verified layout. The board does not write or send text. All three decoders see the same point, filtering, geometry and fixed .85 second dwell. The Dwell reference uses the original core with neutral release, not the complete prior app UI, magnetic snap, adaptive dwell, language model, or navigation. Previous streaming and time-weighted engines differ only in accumulation and fresh-release policy; no threshold reduction. The clock advances even if no frames arrive. Cancellation/foreground loss aborts the trial.
+ 
+Results: correct/wrong/missed trials, extra/early selections, false reading/release activations, median onset-to-decision (not physiological latency), region counts, delivered/valid frames, valid-time coverage and minimum stage coverage, fraction of valid stationary target frames whose centered Gaussian mass is below .75. Descriptive covariance and bias of fixation median residuals are not fitted into the model, nor used as calibrated uncertainty. Trial eligibility requires >=80% total valid time, >=75% per stage, at least 12 valid settled observations per instructed target. Instructed labels are not independently measured intent. The report is local JSON with aggregate metrics only; no images or personal text. Click Salva confronto to export into ~/Library/Logs/Sguardo. Do not send raw logs or recordings. 
+
+The original GuidedTest helper remains for historical core tests; the previously broken live guided test has been replaced with this controlled benchmark, which does not estimate full typing speed or pursuit latency. Need repeat independently before choosing a decoder. To measure full-app typing speed, a separate safe composition benchmark with character-error rate is still necessary.
+
+## Other hardening
+Second tracker must provide >=75% usable unique frames relative to primary accepted frames in each fixation (not absolute webcam coverage); rejected repeats cannot keep old samples. Core ML remains offline real-tensor parity only; full native preprocessing, covariance-based predictive uncertainty, adaptive calibration and full engine actor separation remain future gates. 
+
+## Synthetic comparisons
+Neural checks compare identical constant evidence at 15/30/60 FPS and test stale-release recovery. Core checks exercise a full ideal fixed-board trial, all-signal loss, missing reading phase and systematic adjacent-key bias. These are regression fixtures, not measured human performance. CI builds 1.1.0 with signed ad-hoc artifacts; no notarization or hardware validation.

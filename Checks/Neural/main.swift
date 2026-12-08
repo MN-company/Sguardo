@@ -113,4 +113,44 @@ check(StreamingKeyDecoder.fuse([expert("Vision", 8), expert("BlazeGaze", 8)], ke
       "independent family agreement works on compact board")
 check(StreamingKeyDecoder.fuse([expert("Vision", 8), expert("BlazeGaze", 3)], keyCount: 9) == nil,
       "confident cross-family dissent vetoes")
+
+do {
+    // At exactly one second of identical constant input, the temporal integration
+    // must be independent of sampling frequency. This is not a human accuracy test.
+    let scores = [0.62] + Array(repeating: 0.038, count: 10)
+    func accumulated(_ mode: StreamingKeyDecoder.EvidenceMode, fps: Int) -> Double {
+        var decoder = StreamingKeyDecoder(mode: mode)
+        for i in 0...fps {
+            _ = decoder.update(time: Double(i)/Double(fps), layout: 1, keyCount: 9,
+                               scores: scores, anchorValid: true, released: false, neutral: false)
+        }
+        return decoder.accumulatedScores[0]
+    }
+    let old = [15,30,60].map { accumulated(.legacy,fps:$0) }
+    let science = [15,30,60].map { accumulated(.timeWeighted,fps:$0) }
+    check(old[2]-old[0] > 0.03, "legacy frame product amplifies identical evidence with FPS")
+    check(science.max()! - science.min()! < 1e-10, "time-weighted evidence is FPS invariant on constant input")
+    check(science.allSatisfy { $0 <= 0.62 && $0 >= 0.61 }, "temporal averaging does not manufacture confidence")
+    print("science constant-evidence benchmark: legacy=\(old); timeWeighted=\(science)")
+    var decoder = StreamingKeyDecoder(mode:.timeWeighted)
+    var events:[Int] = []
+    var t = 0.0
+    func feed(_ key: Int, frames: Int, released: Bool = false, missing: Bool = false) {
+        for _ in 0..<frames {
+            t += 1.0/30
+            if let event = decoder.update(time:t,layout:1,keyCount:4,
+                    scores: missing ? nil : streamScores(key,count:4),
+                    anchorValid:true,released:released,neutral:key==4) { events.append(event) }
+        }
+    }
+    feed(0,frames:40,released:true)
+    check(events.isEmpty, "stale release at startup cannot unlock science decoder")
+    feed(4,frames:30); feed(0,frames:45)
+    check(events == [0], "science decoder selects once after neutral")
+    t += 1
+    feed(1,frames:60,released:true)
+    check(events == [0], "long gap requires fresh neutral even with stale release")
+    feed(4,frames:30); feed(1,frames:45)
+    check(events == [0,1], "recovery requires and accepts a fresh neutral witness")
+}
 print("\(checks) experimental native decoder checks passed")

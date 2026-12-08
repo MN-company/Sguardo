@@ -11,14 +11,20 @@ public struct PairedTrackerCalibration: Sendable {
     private var heldOut: [Fixation] = []
     public init() {}
 
-    public mutating func record(target: Point, observations: [Observation], validation: Bool) {
+    public mutating func record(target: Point, observations: [Observation], validation: Bool, expectedFrames: Int? = nil) {
         guard target.x.isFinite, target.y.isFinite else { return }
+        // A failed repeat must not retain an earlier valid-looking sample set.
+        if validation { heldOut.removeAll { $0.target == target } }
+        else { training.removeAll { $0.target == target } }
+        let expected = expectedFrames ?? observations.count
+        guard expected >= 12, observations.count <= expected else { return }
         let usable = Array(observations.prefix(120)).filter {
             $0.quality >= 0.55 && $0.time.isFinite &&
             $0.features.count == FeatureLayout.count && $0.features.allSatisfy(\.isFinite)
         }
         let poseModes = Set(usable.map { FeatureLayout.poseIsMeasured(in: $0.features, poseAvailable: $0.poseAvailable) })
-        guard usable.count >= 12, poseModes.count == 1 else { return }
+        guard usable.count >= 12, Double(usable.count)/Double(expected) >= 0.75,
+              Set(usable.map(\.time)).count == usable.count, poseModes.count == 1 else { return }
         let fixation = Fixation(target: target, observations: usable)
         if validation {
             heldOut.removeAll { $0.target == target }

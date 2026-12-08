@@ -2215,4 +2215,48 @@ do {
     fence.advanceForStageChange(from: .moving(progress: 1), to: .verifying(point: 0, total: 5), at: 101)
     check(!fence.accepts(captureTime: 100.99) && fence.accepts(captureTime: 101), "new verification stage fences old motion frames")
 }
+
+do {
+    func runScience(fps: Int, noSignal: Bool = false, loseReading: Bool = false,
+                    wrong: Bool = false) -> ScienceTrial.Report? {
+        var trial = ScienceTrial(compact:false,start:100)
+        var t = 100.0
+        while trial.stage != .finished && t < 180 {
+            trial.advance(now:t)
+            if trial.stage == .finished { break }
+            let point: Point
+            if let key = trial.stage.target {
+                let r = trial.regions[wrong ? (key+1)%trial.keyCount : key]
+                point = Point(r.x+r.w/2,r.y+r.h/2)
+            } else { point = Point(0.5,0.18) }
+            trial.observe(time:t,point:noSignal || (loseReading && trial.stage == .reading) ? nil : point,
+                          calibrationError:0.01)
+            t += 1/Double(fps)
+        }
+        return trial.report()
+    }
+    if let report = runScience(fps:30) {
+        check(report.targetTrials == 8 && report.sufficientCoverage, "continuous science trial completes all targets")
+        check(report.baseline.correctTrials == 8 && report.previous.correctTrials == 8 && report.science.correctTrials == 8,
+              "all three policies decode an ideal controlled signal")
+        check(report.science.readingActivations == 0 && report.science.releaseActivations == 0,
+              "science trial counts true no-selection windows")
+        check(report.fixationResiduals?.fixations == 8, "residual covariance is estimated per fixation")
+        check(report.science.regionTotal == [2,2,2,2], "each region receives equal labeled trials")
+        check((try? JSONEncoder().encode(report)) != nil, "report serializes as finite numeric aggregates")
+        print("science fixed-board ideal: baseline=\(report.baseline.correctTrials), legacy=\(report.previous.correctTrials), science=\(report.science.correctTrials)")
+    } else { check(false,"science report exists") }
+    if let report = runScience(fps:30,noSignal:true) {
+        check(!report.sufficientCoverage && report.validTimeFraction == 0 && report.science.missedTrials == 8,
+              "no signal never masquerades as a successful negative trial")
+    } else { check(false,"no-camera trial terminates on clock") }
+    if let report = runScience(fps:30,loseReading:true) {
+        check(!report.sufficientCoverage && report.minimumStageCoverage == 0,
+              "missing reading phase fails coverage regardless of total")
+    } else { check(false,"missing-phase report exists") }
+    if let report = runScience(fps:30,wrong:true) {
+        check(report.science.wrongTrials == 8 && report.science.correctTrials == 0,
+              "instructed labels expose systematic wrong-key decisions")
+    } else { check(false,"biased trial report exists") }
+}
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

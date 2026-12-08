@@ -51,6 +51,7 @@ public struct ScienceTrial {
         public let deliveredFrames: Int
         public let validFrames: Int
         public let validTimeFraction: Double
+        public let minimumStageCoverage: Double
         public let maxMassBelowThresholdFraction: Double?
         public let baseline: Metrics
         public let previous: Metrics
@@ -110,6 +111,8 @@ public struct ScienceTrial {
     private var totalSeconds = 0.0, validSeconds = 0.0, readingSeconds = 0.0, releaseSeconds = 0.0
     private var fixationPoints: [Point] = [], residuals: [Point] = []
     private var targetsSeen = 0
+    private var stageValidSeconds = 0.0
+    private var minimumStageCoverage = 1.0
     public init(compact: Bool, start: Double) {
         keyCount = compact ? 9 : 4
         regions = compact ? CalibrationQuality.compactRegions : CalibrationQuality.spaciousRegions
@@ -130,7 +133,11 @@ public struct ScienceTrial {
     public mutating func advance(now: Double) {
         guard now.isFinite, stage != .finished, now-onset >= stage.duration else { return }
         let elapsed = now-onset
-        if stage != .introduction { totalSeconds += elapsed }
+        if stage != .introduction {
+            totalSeconds += elapsed
+            minimumStageCoverage = min(minimumStageCoverage, stageValidSeconds/elapsed)
+        }
+        stageValidSeconds = 0
         if stage == .reading { readingSeconds += elapsed }
         if stage == .release { releaseSeconds += elapsed }
         if let key = stage.target {
@@ -156,7 +163,8 @@ public struct ScienceTrial {
         lastFrame = time
         let measured = stage != .introduction
         if measured { delivered += 1 }
-        guard let point, point.x.isFinite, point.y.isFinite, calibrationError.isFinite,
+        guard let point, point.x.isFinite, point.y.isFinite, abs(point.x) <= 4, abs(point.y) <= 4,
+              calibrationError.isFinite,
               calibrationError >= 0 else {
             lastValid = nil
             dwell.cancelCandidate()
@@ -166,7 +174,9 @@ public struct ScienceTrial {
         }
         if measured {
             valid += 1
-            if let lastValid, time-lastValid <= 0.15 { validSeconds += time-lastValid }
+            if let lastValid, time-lastValid <= 0.15 {
+                validSeconds += time-lastValid; stageValidSeconds += time-lastValid
+            }
         }
         lastValid = time
         if gap > 0.15 { filter.reset(); dwell.reset() }
@@ -220,8 +230,9 @@ public struct ScienceTrial {
         return Report(keyCount: keyCount, dwellSeconds: dwellSeconds, targetTrials: targetsSeen,
             readingSeconds: readingSeconds, releaseSeconds: releaseSeconds, totalSeconds: totalSeconds,
             deliveredFrames: delivered, validFrames: valid, validTimeFraction: coverage,
+            minimumStageCoverage: minimumStageCoverage,
             maxMassBelowThresholdFraction: feasibleFrames > 0 ? Double(impossibleFrames)/Double(feasibleFrames) : nil,
             baseline: a.report(), previous: b.report(), science: c.report(), fixationResiduals: covariance,
-            sufficientCoverage: coverage >= 0.8 && residuals.count == targetsSeen)
+            sufficientCoverage: coverage >= 0.8 && minimumStageCoverage >= 0.75 && residuals.count == targetsSeen)
     }
 }
