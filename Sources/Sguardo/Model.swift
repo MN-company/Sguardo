@@ -280,6 +280,9 @@ struct Tile: Identifiable {
     @Published var pursuitNote = ""
     var pursuitSamples: [(time: Double, target: Point, reported: Point)] = []
     var pursuitStart: Double?
+    /// When the moving pass began, on the wall clock. The dot's animation is driven by this and
+    /// not by frame arrival, so a camera stall cannot freeze the stimulus.
+    var pursuitStartedAt: Double = 0
     var pursuitFilter = AdaptiveFilter()
     var pursuitTimeout: Task<Void, Never>?
     var pursuitFramesSeen = 0
@@ -922,8 +925,28 @@ struct Tile: Identifiable {
         // when that feature was appended, so a face that merely looked down was rejected as
         // "head moved": the guard has to name the columns it means.
         let pose = FeatureLayout.poseIndices
-        guard baseline.count == o.features.count,
-              pose.allSatisfy({ abs(baseline[$0] - o.features[$0]) < 0.14 }) else {
+        // The length check and the comparisons must not be in the same condition. They were,
+        // and the else-branch then indexed `baseline[a]` with the same indices the guard had just
+        // rejected: as soon as the counts disagreed, the "report why" branch crashed with
+        // `Index out of range` instead of reporting anything. Reproduced from the crash report
+        // (Model.swift:929, SIGTRAP, EXC_BREAKPOINT) — the app died the moment a frame arrived
+        // whose feature count differed from the baseline, which is exactly what happens after a
+        // calibration is restarted or aborted mid-session.
+        guard baseline.count == o.features.count, o.features.count >= FeatureLayout.count else {
+            result = .rejectedPose
+            // Say the shape mismatch instead of guessing at a pose difference that cannot be
+            // computed. This is a real state (a stale baseline), not noise, and it must be
+            // visible: it means calibration has not completed for this session.
+            DiagnosticLog.shared.warning(.tracking, "feature_shape_mismatch", [
+                "baseline": baseline.count, "features": o.features.count,
+                "expected": FeatureLayout.count, "calibrating": calibrating,
+                "readiness": String(describing: readiness)
+            ])
+            status = "Il modello non corrisponde al segnale: ricalibra (o annulla con Esc)."
+            resetTracking()
+            return
+        }
+        guard pose.allSatisfy({ abs(baseline[$0] - o.features[$0]) < 0.14 }) else {
             result = .rejectedPose
             let diffs: [Double] = pose.map { (a: Int) in
                 (abs(baseline[a] - o.features[a]) * 1000).rounded() / 1000

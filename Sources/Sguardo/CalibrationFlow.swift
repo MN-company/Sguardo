@@ -355,16 +355,54 @@ extension Model {
     @discardableResult
     func refitCalibration() -> Bool {
         let penalties = FeatureLayout.penalties()
-        guard calibration.fitRobust(rows, penaltyShape: penalties,
-                                     collectionWeights: rowWeights) else {
-            status = "Calibrazione fallita"
-            beginCalibration()
+        // Points collected while the user was moving are not fixations, and letting the fit see
+        // them is what produced an 8x mapping. Measured: with a third of the points contaminated,
+        // no ridge strength brings the amplification under 4x, because the model spends its
+        // freedom explaining them. So they are removed before the fit, and the count is reported
+        // so the user knows the calibration is being built on fewer points — and why.
+        let stable = rows.indices.filter { rowWeights[$0] >= 0.45 }
+        let dropped = rows.count - stable.count
+        if dropped > 0, stable.count >= 25 {
+            let keptRows = stable.map { rows[$0] }
+            let keptWeights = stable.map { rowWeights[$0] }
+            DiagnosticLog.shared.warning(.calibration, "unstable_points_dropped", [
+                "dropped": dropped, "kept": keptRows.count,
+                "threshold_weight": 0.45
+            ])
+            guard calibration.fitRobust(keptRows, penaltyShape: penalties,
+                                        collectionWeights: keptWeights) else {
+                status = "Calibrazione fallita"
+                beginCalibration()
+                return true
+            }
+        } else if dropped > 0 {
+            // Too few good points to drop the bad ones: say so rather than fit a mapping that
+            // will amplify noise.
+            status = "Troppi punti raccolti in movimento (\(dropped) su \(rows.count)): la calibrazione non è affidabile."
+            calibrationMessage = "Restiamo fermi mentre il punto è fermo. Riprovo tra poco."
+            calibrationRetry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                self?.beginCalibration()
+            }
             return true
+        } else {
+            guard calibration.fitRobust(rows, penaltyShape: penalties,
+                                        collectionWeights: rowWeights) else {
+                status = "Calibrazione fallita"
+                beginCalibration()
+                return true
+            }
         }
         // A fit can reproduce its own points and still be unusable: if the mapping turns a 1%
         // landmark change into a screen-wide jump, the pointer will be chaos and the reported
-        // error will not say so. This user's profile measured 15.5x against a healthy 2-3x, and
-        // the app kept calibrating forever without ever naming the reason.
+        // error will not say so. Measured on this user: 8.1x in the log, 15.5x in an earlier
+        // saved profile, against 2-3x for a healthy fit.
+        //
+        // When that happens the response is *not* more ridge. Measured on a bench that
+        // reproduces the failure: no lambda in the grid brings 8.7x under 4x, and a stronger
+        // eye penalty made it worse (6.1x at 0.2 against 3.3x at 0.01). The fit is not
+        // over-regularised or under-regularised — it is being asked to explain points that were
+        // not fixations. The honest response is to drop them and calibrate again.
         let probe = (0..<FeatureLayout.count).map { index in
             rows.map { $0.0[index] }.reduce(0, +) / Double(rows.count)
         }
@@ -377,11 +415,24 @@ extension Model {
             "inlier_fraction": calibration.diagnostics?.inlierFraction ?? -1
         ])
         if amplification > CalibrationStability.maximumAmplification {
-            // Say what is wrong and what fixes it, instead of "calibrazione non superata".
+            // Say what is wrong, what it means, and what fixes it — and name the points that
+            // caused it, because "keep still" is advice you cannot act on without knowing which
+            // moments went wrong.
+            let spreads = (0..<rows.count).map { calibrationPredictSpread(index: $0) }
+            let unstable = spreads.enumerated().filter { $0.element > 0.030 }.count
             status = String(
-                format: "Calibrazione instabile (amplificazione %.0fx, limite %.0fx): la mappa trasforma il rumore in salti.",
-                amplification, CalibrationStability.maximumAmplification)
-            calibrationMessage = "Instabile. Non muovere la testa, guarda il centro del punto, e tieni entrambi gli occhi nella stessa posa."
+                format: "Calibrazione instabile (%.0fx, limite %.0fx): %d punti su %d sono stati raccolti mentre ti muovevi.",
+                amplification, CalibrationStability.maximumAmplification, unstable, rows.count)
+            calibrationMessage = unstable > 0
+                ? "Non muoverti mentre il punto è fermo: è quello il problema, non la precisione."
+                : "Riprova: tieni la testa ferma e guarda il centro di ogni punto."
+            DiagnosticLog.shared.warning(.calibration, "fit_degenerate", [
+                "amplification": (amplification * 100).rounded() / 100,
+                "unstable_points": unstable,
+                "points": rows.count,
+                "lambda": calibration.diagnostics?.lambda ?? -1,
+                "inlier_fraction": calibration.diagnostics?.inlierFraction ?? -1
+            ])
             retriedFitPoint = nil
             calibrationRetry = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -389,6 +440,26 @@ extension Model {
             }
             return true
         }
+        // Collection quality, point by point. This is the number that was missing when the fit
+        // came out degenerate: `inlier_fraction 0.70` says a third of the fixations were
+        // rejected as outliers, and nothing recorded *which* or *why*. A user who moves during
+        // calibration produces points with a wide spread; the fit then spends its freedom
+        // explaining them and the mapping comes out amplifying noise 8x.
+        let spreads = rows.enumerated().map { index, row -> Double in
+            calibrationPredictSpread(index: index)
+        }
+        let worstPoints = spreads.enumerated()
+            .sorted { $0.element > $1.element }
+            .prefix(6)
+            .map { ["index": $0.offset, "spread": ($0.element * 10000).rounded() / 10000] }
+        let wideCount = spreads.filter { $0 > 0.030 }.count
+        DiagnosticLog.shared.info(.calibration, "collection_quality", [
+            "points": rows.count,
+            "median_spread": ((spreads.sorted()[max(0, spreads.count / 2)]) * 10000).rounded() / 10000,
+            "widest": worstPoints,
+            "points_above_3pct": wideCount,
+            "weights_below_half": rowWeights.filter { $0 < 0.5 }.count
+        ])
         stats.log("calibration_fit", [
             "lambda": calibration.diagnostics?.lambda ?? 0,
             "dof": round((calibration.diagnostics?.effectiveDegreesOfFreedom ?? 0) * 100) / 100,
@@ -635,6 +706,17 @@ extension Model {
             "after": round(verdict.after * 10000) / 10000,
             "magnitude": round(field.magnitude * 10000) / 10000
         ])
+    }
+
+    /// Notes the reason a point was refused, so the retry can say what to do.
+    private func calibrationPredictSpread(index: Int) -> Double {
+        // `rowWeights` store `collectionWeight`, which is 1/max(1,(spread/ref)^2) floored at
+        // 0.25. Inverting it recovers the spread without storing it a second time.
+        let reference = 0.012
+        guard rowWeights.indices.contains(index) else { return 0 }
+        let weight = max(0.25, rowWeights[index])
+        guard weight < 0.999 else { return 0 }
+        return reference / weight.squareRoot()
     }
 
     /// Mean distance of each sample from the point's own mean: how settled the eye was.

@@ -28,53 +28,72 @@ extension Model {
         pursuitSamples.removeAll(keepingCapacity: true)
         pursuitStart = nil
         pursuitResult = nil
+        pursuitLatency = nil
         pursuitActive = true
         calibrating = true
         useSaccadePass = true
-        armPursuitTimeout()
-        // A fresh filter: this pass is a series of jumps, and any history from the static grid
-        // would smear the very edges the measurement depends on.
+        pursuitFramesSeen = 0
         pursuitFilter.reset()
         targets = []
         target = MotionCheck.saccadePoints[0]
         calibrationProgress = 0
-        calibrationMessage = "Ultima parte: segue il punto con gli occhi · Spazio mette in pausa"
+        pursuitStartedAt = ProcessInfo.processInfo.systemUptime
+        calibrationMessage = "Ultima parte: segui il punto con gli occhi · Spazio mette in pausa"
         DiagnosticLog.shared.info(.calibration, "pursuit_begin", [
             "points": MotionCheck.saccadePoints.count,
             "seconds": MotionCheck.saccadeDuration
         ])
+        // The dot is driven by the clock, not by frame arrival.
+        //
+        // This is the bug the user hit: the target only moved inside `collectPursuit`, so when
+        // the camera stopped delivering frames the dot froze in place and the phase could never
+        // end — thirteen seconds of a motionless dot, then Space, then nothing. A visible
+        // stimulus must not depend on the measurement it is driving. The clock task below owns
+        // the animation and the deadline; frames only decide whether a sample is recorded.
+        startPursuitClock()
         return true
+    }
+
+    /// Advances the dot and ends the pass on wall-clock time.
+    private func startPursuitClock() {
+        pursuitTimeout?.cancel()
+        pursuitTimeout = Task { @MainActor [weak self] in
+            while true {
+                do { try await Task.sleep(for: .milliseconds(33)) } catch { return }
+                guard let self, self.pursuitActive else { return }
+                guard !self.calibrationPaused else { continue }
+                let elapsed = ProcessInfo.processInfo.systemUptime - self.pursuitStartedAt
+                if elapsed >= MotionCheck.saccadeDuration {
+                    self.calibrationProgress = 1
+                    self.finishPursuitPhase()
+                    return
+                }
+                let index = min(MotionCheck.saccadePoints.count - 1,
+                                Int(elapsed / MotionCheck.saccadeHop))
+                self.target = MotionCheck.saccadePoints[index]
+                self.calibrationProgress = min(1, elapsed / MotionCheck.saccadeDuration)
+            }
+        }
     }
 
     /// Called from `receive` while `pursuitActive`. `raw` is the uncorrected prediction, which is
     /// exactly what the pursuit measurement needs: it must not be fed a correction derived from
     /// the quantity it is measuring.
     func collectPursuit(_ raw: Point, time: Double) {
-        guard pursuitActive else { return }
-        if pursuitStart == nil {
-            pursuitStart = time
-        }
+        guard pursuitActive, !calibrationPaused else { return }
         pursuitFramesSeen += 1
-        let elapsed = time - (pursuitStart ?? time)
-        let total = MotionCheck.saccadeDuration
-        let progress = min(1, elapsed / total)
-        calibrationProgress = progress
-        let index = min(MotionCheck.saccadePoints.count - 1, Int(elapsed / MotionCheck.saccadeHop))
+        if pursuitStart == nil { pursuitStart = time }
+        let elapsed = ProcessInfo.processInfo.systemUptime - pursuitStartedAt
+        let index = min(MotionCheck.saccadePoints.count - 1,
+                        Int(elapsed / MotionCheck.saccadeHop))
         let point = MotionCheck.saccadePoints[index]
-        target = point
-        // The dot is shown moved on from the previous one; the eye is given the whole hop to
-        // make the saccade, and the samples start only once it has settled.
         let withinHop = elapsed - Double(index) * MotionCheck.saccadeHop
-        if withinHop > MotionCheck.saccadeSettle {
-            pursuitSamples.append((time: time, target: point,
-                                   reported: pursuitFilter.update(raw, time: time)))
-        } else {
-            // Still travelling: feed the filter so it is not stale on arrival, but record
-            // nothing. A saccade in progress is not a measurement of anything.
-            _ = pursuitFilter.update(raw, time: time)
+        // Feed the filter every frame so it is never stale on arrival, but only *record* once
+        // the saccade has settled: a jump in progress is not a measurement of anything.
+        let smoothed = pursuitFilter.update(raw, time: time)
+        if withinHop > MotionCheck.saccadeSettle, withinHop < MotionCheck.saccadeHop - 0.04 {
+            pursuitSamples.append((time: time, target: point, reported: smoothed))
         }
-        guard progress >= 1 else { return }
-        finishPursuitPhase()
     }
 
     private func finishPursuitPhase() {
@@ -82,6 +101,7 @@ extension Model {
         pursuitTimeout?.cancel()
         pursuitTimeout = nil
         pursuitActive = false
+        let frames = pursuitFramesSeen
         calibrationProgress = 0
         // The saccade estimator replaces the circle one. Measured, the circle attributes the
         // eye's own pursuit lag (80-130 ms) to the camera, which is worse than not measuring:
@@ -94,7 +114,8 @@ extension Model {
             "latency_ms": (measured.latency * 1000).rounded(),
             "agreement": (measured.agreement * 10000).rounded() / 10000,
             "usable_fraction": (measured.usableFraction * 10000).rounded() / 10000,
-            "samples": measured.samples
+            "samples": measured.samples,
+            "frames_seen": frames
         ])
         pursuitResult = result
         pursuitSamples.removeAll(keepingCapacity: true)
@@ -147,26 +168,6 @@ extension Model {
         ])
     }
 
-    /// Watchdog for the moving phase.
-    ///
-    /// Without it the phase had no way out: completion depends on the clock reaching the end,
-    /// and that clock only advances when frames arrive. A stall left `pursuitActive` true with no
-    /// frames and no deadline — the app waited for ever, which is what the log shows after
-    /// `pursuit_begin`: three minutes of pause/resume and nothing else.
-    private func armPursuitTimeout() {
-        pursuitTimeout?.cancel()
-        pursuitTimeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(MotionCheck.saccadeDuration * 1.6)) } catch { return }
-            guard let self, self.pursuitActive else { return }
-            DiagnosticLog.shared.warning(.calibration, "saccade_timeout", [
-                "samples": self.pursuitSamples.count,
-                "frames_seen": self.pursuitFramesSeen
-            ])
-            self.pursuitNote = "Passaggio non completato: nessun ritardo misurato."
-            self.finishPursuitWithoutMeasurement()
-        }
-    }
-
     /// Ends the moving phase when it produced nothing usable, and continues the calibration.
     ///
     /// Continuing rather than aborting is deliberate: the static grid is complete and valuable,
@@ -175,6 +176,9 @@ extension Model {
         pursuitTimeout?.cancel()
         pursuitTimeout = nil
         pursuitActive = false
+        DiagnosticLog.shared.warning(.calibration, "saccade_no_frames", [
+            "frames_seen": pursuitFramesSeen
+        ])
         pursuitSamples.removeAll(keepingCapacity: true)
         pursuitStart = nil
         calibrationProgress = 0
@@ -222,6 +226,7 @@ extension Model {
         pursuitTimeout = nil
         pursuitFramesSeen = 0
         useSaccadePass = false
+        pursuitActive = false
         pursuitActive = false
         pursuitSamples.removeAll(keepingCapacity: true)
         pursuitStart = nil

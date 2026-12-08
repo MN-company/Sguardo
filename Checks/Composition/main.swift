@@ -332,6 +332,36 @@ private func checkSimulatedGaze(_ model: Model) {
             }
         }
     }
+    // A crashed app, not a bad number.
+    //
+    // Report Sguardo-2026-12-08-105958.ips: SIGTRAP, EXC_BREAKPOINT, "Index out of range" at
+    // Model.swift:929. The pose guard combined "the counts agree" with "the pose columns are
+    // close" in one condition, and the else-branch then indexed `baseline[a]` with indices the
+    // guard had just rejected. The first version of this test set only `baseline` short, which
+    // made `predict` fail before the guard and never reached the crash: it passed against the
+    // buggy code. What reaches it is a *valid* calibration with a *stale* baseline, which is
+    // exactly the state after a calibration is restarted mid-session.
+    do {
+        model.preferences.pursuitPhaseEnabled = false
+        model.calibrating = false
+        model.readiness = .ready
+        model.page = "root"
+        // A good calibration on another feature count: predict succeeds, the baseline does not.
+        model.calibration = Calibration()
+        model.calibration.wx = Array(repeating: 0.1, count: FeatureLayout.count)
+        model.calibration.wy = Array(repeating: 0.1, count: FeatureLayout.count)
+        for baselineLength in [0, 3, 11] {
+            model.baseline = [Double](repeating: 0, count: baselineLength)
+            // Reaching the next line at all is the assertion: a mismatched baseline used to
+            // trap on the `pose.map` two lines later.
+            hold(Point(0.5, 0.5), frames: 5)
+        }
+        // A matching baseline still does its job: a moved head is rejected, not followed.
+        model.baseline = [Double](repeating: 0, count: FeatureLayout.count)
+        hold(Point(0.5, 0.5), frames: 5)
+        hold(Point(0.5, 0.5), frames: 5, pose: 0.5)
+    }
+
     model.started = true
     model.preferences.pursuitPhaseEnabled = false
     model.beginCalibration()
