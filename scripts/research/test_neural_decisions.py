@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from neural_decisions import (Prototypes, TemporalDecoder, choose, fuse, adaptive_order, run, LABELS, spatial_evidence, choose_kernel)
+from neural_decisions import (Prototypes, TemporalDecoder, choose, fuse, adaptive_order, run, LABELS, spatial_evidence, choose_kernel, BoundedBayesianDecoder, adaptive_fuse)
 
 
 def evidence(label):
@@ -51,6 +51,33 @@ class DecisionsTests(unittest.TestCase):
             self.assertIsNone(d.update(i/30,evidence(str(i%2))))
         self.assertIsNone(d.update(1,evidence('0')))
         self.assertIsNone(d.update(10,np.array([np.nan]*6)))
+
+    def test_bounded_bayesian_short_dropout(self):
+        d = BoundedBayesianDecoder()
+        events = []
+        for i in range(60):
+            out = d.update(i/30, None if i%4==0 else evidence('0'))
+            if out is not None: events.append(out)
+            if i < 30: self.assertEqual(events, [])
+        self.assertEqual(events, ['0'])
+
+    def test_bounded_bayesian_long_gap_and_anchor(self):
+        d = BoundedBayesianDecoder()
+        for i in range(15): self.assertIsNone(d.update(i/30, evidence('0')))
+        for i in range(15,24): self.assertIsNone(d.update(i/30, None))
+        for i in range(24,38): self.assertIsNone(d.update(i/30, evidence('0')))
+        self.assertIsNone(d.update(38/30, evidence('0'), anchor_valid=False))
+        for i in range(39,100): self.assertIsNone(d.update(i/30, evidence('0')))
+        for i in range(100,115): self.assertIsNone(d.update(i/30, evidence('neutral')))
+        events = [d.update(i/30, evidence('1')) for i in range(115,150)]
+        self.assertEqual([e for e in events if e is not None], ['1'])
+
+    def test_adaptive_mixture_weak_expert_and_veto(self):
+        weak = np.ones(6)/6
+        self.assertEqual(choose(adaptive_fuse([(evidence('0'), .8), (evidence('0'), .6), (weak, .9)])), '0')
+        self.assertIsNone(adaptive_fuse([(evidence('0'), .8), (evidence('0'), .6), (evidence('1'), .1)]))
+        self.assertIsNone(adaptive_fuse([(evidence('0'), .8), (weak, .9)]))
+        self.assertIsNone(adaptive_fuse([(evidence('0'), .8), (evidence('0'), np.nan)]))
 
     def test_adaptive_unique(self):
         p = np.array([[.15+.7*c/6,.20+.64*r/6] for r in range(7) for c in range(7)]+[[.5,.18]])
