@@ -601,21 +601,33 @@ private func checkSimulatedGaze(_ model: Model) {
     precondition(model.driftAnchor == 1, "the second anchor follows the first")
     // Stay on the wrong target for the remaining anchors: the witness must reject the result.
     hold(DriftCheck.targets[0], frames: 400)
-    // A failed save-verification closes the flow and *then* asks for a full calibration. The
-    // previous assertion required `calibrating` to stay true, which encoded the bug: leaving the
-    // flow open made `beginCalibration` refuse its own retry, so the app sat on a message about
-    // a restart that never came.
-    precondition(model.driftAnchor == nil, "the drift flow ended")
-    precondition(model.status.contains("Avvio quella completa")
-                 || model.machine.activity.isCalibration,
-                 "A failed saved-calibration check falls back to full calibration (\(model.status))")
+    // Failed saved verification ends the flow and retains the result. It never schedules
+    // an unsolicited full calibration or permits typing with the unverified mapping.
+    precondition(model.driftAnchor == nil && !model.recheckingSavedCalibration, "the drift flow ended")
+    precondition(!model.calibrating && !model.isReady && model.layout == .unavailable
+                 && model.page == "calibration" && model.calibrationRetry == nil,
+                 "Failed saved verification must stop and block selection (\(model.status))")
+    let failure = model.calibrationFailure
+    precondition(failure?.contains("calibrazione salvata") == true, "the failure reason is retained")
+    hold(neutral, frames: 180)
+    precondition(model.calibrationFailure == failure && !model.calibrating && !model.isReady,
+                 "failure remains visible without automatically restarting")
+    precondition(model.text == "ciao ", "failed saved verification preserves composition")
+
+    // Explicit retry with head-only signal must still be rejected, regardless of which
+    // numerical guard catches the inadequate signal first.
     headOnly = true
     calibrate()
-    // The rejection is complete information; the flow must not be left half-open for it.
-    precondition(model.status.contains("Segnale degli occhi insufficiente")
-                 || model.machine.activity.isCalibration,
-                 "A rejected calibration says why (\(model.status))")
+    precondition(!model.calibrating && !model.isReady && model.layout == .unavailable
+                 && model.calibrationFailure != nil && model.calibrationRetry == nil,
+                 "A rejected calibration reports a persistent failure and keeps typing locked")
     precondition(model.text == "ciao ", "Calibration rejection should preserve the composition")
+    // Restore a genuinely usable mapping before testing keyboard navigation and pursuit.
+    headOnly = false
+    imposedShift = Point(0, 0)
+    calibrate()
+    precondition(model.isReady && !model.calibrating && model.calibrationFailure == nil,
+                 "An explicit retry with valid eye signal restores verified selection (\(model.status))")
     // Regressione: confermare una parola e poi tornare a "Scrivi" non deve bloccarsi.
     // Prima la pagina cambiava sotto lo stesso punto e il tasto nuovo restava bloccato.
     model.page = "root"
@@ -624,7 +636,7 @@ private func checkSimulatedGaze(_ model: Model) {
     let rootTile = center(0)
     let startedAt = time
     hold(rootTile, frames: 200)
-    precondition(model.page != "root" || model.evidence.isEmpty,
+    precondition(model.page != "root",
                  "returning to Scrivi after a word must not hang")
     precondition(time - startedAt < 9.0,
                  "the trip to the next page took \(time - startedAt) s")
