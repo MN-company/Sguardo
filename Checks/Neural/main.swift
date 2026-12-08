@@ -46,4 +46,34 @@ check(exportedRows.count == 2, "only allowlisted events")
 check(exportedRows[0]["rmse"] as? Double == 0.12 && exportedRows[0]["layout"] as? String == "spacious", "numeric metrics kept")
 check(exportedRows[1]["frames_seen"] as? Int == 42 && exportedRows[1]["samples"] == nil, "arbitrary strings refused")
 check(!String(decoding: exported, as: UTF8.self).contains("PRIVATE"), "no personal fields leak")
+var bounded = BoundedBayesianKeyDecoder(requireRelease: false)
+var boundedEvents: [Decoder.Region] = []
+for i in 0..<60 {
+    if let event = bounded.update(time: Double(i)/30, scores: i % 4 == 0 ? nil : p(.topLeft)) {
+        boundedEvents.append(event)
+    }
+    if i == 29 { check(boundedEvents.isEmpty, "missing frames cannot earn dwell credit") }
+}
+check(boundedEvents == [.topLeft], "short missing frames pause, not erase, dwell")
+bounded.reset(requireRelease: false)
+boundedEvents = []
+for i in 0..<15 { _ = bounded.update(time: Double(i)/30, scores: p(.topLeft)) }
+for i in 15..<24 { _ = bounded.update(time: Double(i)/30, scores: nil) }
+for i in 24..<38 {
+    if let event = bounded.update(time: Double(i)/30, scores: p(.topLeft)) { boundedEvents.append(event) }
+}
+check(boundedEvents.isEmpty, "long dropout clears accumulated evidence")
+_ = bounded.update(time: 38.0/30, scores: p(.topLeft), anchorValid: false)
+for i in 39..<100 {
+    if let event = bounded.update(time: Double(i)/30, scores: p(.topLeft)) { boundedEvents.append(event) }
+}
+check(boundedEvents.isEmpty, "invalid anchor locks decoder")
+for i in 100..<115 { _ = bounded.update(time: Double(i)/30, scores: p(.neutral)) }
+for i in 115..<150 {
+    if let event = bounded.update(time: Double(i)/30, scores: p(.topRight)) { boundedEvents.append(event) }
+}
+check(boundedEvents == [.topRight], "explicit release restores bounded decoder")
+check(BoundedBayesianKeyDecoder.adaptiveMixture([(p(.topLeft),0.8),(p(.topLeft),0.6),([1,1,1,1,1,1],0.9)]).flatMap(Decoder.choice) == .topLeft, "two reliable experts with weak third")
+check(BoundedBayesianKeyDecoder.adaptiveMixture([(p(.topLeft),0.8),(p(.topLeft),0.6),(p(.topRight),0.1)]) == nil, "confident dissent veto")
+check(BoundedBayesianKeyDecoder.adaptiveMixture([(p(.topLeft),0.8),([1,1,1,1,1,1],0.9)]) == nil, "one expert cannot activate mixture")
 print("\(checks) experimental native decoder checks passed")
