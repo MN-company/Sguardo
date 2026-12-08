@@ -33,8 +33,11 @@ jobs:
         run: |
           graphify extract . --code-only --exclude 'Sources/CMediaPipe/vendor/**'
           test -s graphify-out/graph.json
+          graphify cluster-only .
           test -s graphify-out/GRAPH_REPORT.md
           cat graphify-out/GRAPH_REPORT.md
+          graphify query 'Model receive Camera collectPursuit calibration' --budget 4000 || true
+          graphify query 'BoundedBayesianKeyDecoder adaptiveMixture BlazeGazeCoreML' --budget 4000 || true
       - name: Upload graph
         uses: actions/upload-artifact@v4
         with:
