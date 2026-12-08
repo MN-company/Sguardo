@@ -2137,6 +2137,24 @@ check(CalibrationQuality.residualSelectionTargets.allSatisfy { p in
     !CalibrationQuality.calibrationGrid.contains(p) && !CalibrationQuality.targets.contains(p) && !CalibrationQuality.compactExtraTargets.contains(p)
 }, "P0 model selection targets are distinct from training and final verification")
 check(CalibrationMapping.correct(Point(0.4, 0.6), gain: 1.1, field: nil).distance(Point(0.44, 0.66)) < 1e-12, "P0 shared fixed mapping applies measured gain")
+do {
+    var paired = PairedTrackerCalibration()
+    func sample(_ p: Point, _ t: Double) -> Observation {
+        Observation([1, (p.x-0.5)*0.2, (p.y-0.5)*0.2, (p.x-0.5)*0.2, (p.y-0.5)*0.2,
+                     0,0,0,0,0,0,0], time: t, quality: 1)
+    }
+    for p in CalibrationQuality.calibrationGrid {
+        paired.record(target: p, observations: (0..<20).map { sample(p, Double($0)/30) }, validation: false)
+    }
+    check(paired.fit() == nil, "second tracker without independent validation cannot vote")
+    for p in CalibrationQuality.targets + CalibrationQuality.compactExtraTargets {
+        paired.record(target: p, observations: (0..<20).map { sample(p, Double($0)/30) }, validation: true)
+    }
+    let profile = paired.fit()
+    check(profile != nil && (profile?.reliability ?? 0) >= 0.60, "independently validated second tracker earns profile")
+    check(profile?.predict(sample(Point(0.23,0.64), 1)).map { $0.distance(Point(0.23,0.64)) < 0.03 } ?? false,
+          "second tracker maps independent observations")
+}
 
 let p0Mailbox = LatestValueMailbox<Int>()
 check(p0Mailbox.offer(1), "P1 first sample schedules a consumer")

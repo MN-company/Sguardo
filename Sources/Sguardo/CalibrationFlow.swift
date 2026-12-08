@@ -41,6 +41,8 @@ extension Model {
         retriedValidationRegion = nil
         retriedFitPoint = nil
         rows = []
+        pairedCalibration = PairedTrackerCalibration()
+        pairedCollected.removeAll(keepingCapacity: true)
         rowWeights = []
         rowSpreads = []
         rowPoseMeasured = []
@@ -152,6 +154,7 @@ extension Model {
     private func restartCurrentPoint() {
         stageStart = nil
         collected.removeAll(keepingCapacity: true)
+        pairedCollected.removeAll(keepingCapacity: true)
         driftSamples.removeAll(keepingCapacity: true)
         calibrationProgress = 0
         elapsed = 0
@@ -390,7 +393,7 @@ extension Model {
         armDriftTimeout()
     }
 
-    func collect(_ o: Observation) {
+    func collect(_ o: Observation, alternate: Observation? = nil) {
         guard o.features.count == FeatureLayout.count, o.features.allSatisfy(\.isFinite) else { return }
         let measured = FeatureLayout.poseIsMeasured(in: o.features, poseAvailable: o.poseAvailable)
         if collectionPoseMode == nil { collectionPoseMode = measured }
@@ -402,7 +405,12 @@ extension Model {
         elapsed = o.time - stageStart!
         // Sampling now starts after the shorter settle and needs more samples: 30 instead of
         // 12. The duration is derived, not fixed, so changing either number stays consistent.
-        if elapsed > CalibrationQuality.settleSeconds { collected.append(o) }
+        if elapsed > CalibrationQuality.settleSeconds {
+            collected.append(o)
+            if camera.dualTrackerRequested, let alternate, alternate.time == o.time, pairedCollected.count < 120 {
+                pairedCollected.append(alternate)
+            }
+        }
         let samplingWindow = Double(CalibrationQuality.samplesPerPoint) / 30.0
         calibrationProgress = min(1, max(0, (elapsed - CalibrationQuality.settleSeconds) / samplingWindow))
         guard elapsed >= CalibrationQuality.settleSeconds + samplingWindow * 0.85,
@@ -443,6 +451,10 @@ extension Model {
             rowSpreads.append(spread)
             rowPoseMeasured.append(poseMeasured)
         }
+        if camera.dualTrackerRequested, !validation || residualSelectionComplete {
+            pairedCalibration.record(target: target, observations: pairedCollected, validation: validation)
+        }
+        pairedCollected.removeAll(keepingCapacity: true)
         collected = []
         stageStart = nil
         if retryingValidation || retryingFit {
@@ -834,6 +846,7 @@ extension Model {
         // The one place a calibration becomes usable. The machine states it, so no other path
         // can declare a mapping ready by accident.
         finishCalibrationActivity()
+        launchPairedFit(primaryReliability: quality?.worstRegionHitRate ?? 0)
         page = "root"
         dwell.reset()
         isDwellLocked = dwell.locked

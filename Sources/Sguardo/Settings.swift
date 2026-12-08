@@ -162,7 +162,7 @@ struct SettingsView: View {
             Section("Laboratorio") {
                 Toggle("Confronta decoder bayesiano (solo osservazione)", isOn: $model.compareDecoders)
                     .disabled(model.demo)
-                Text("Non seleziona tasti e non cambia la calibrazione. Registra soltanto conteggi numerici locali. Il confronto non usa ancora più tracker indipendenti in tempo reale.")
+                Text("Non seleziona tasti e non cambia la calibrazione. Registra soltanto conteggi numerici locali. Il doppio tracker richiede l’avvio sperimentale --dual-tracker-shadow, un runtime locale e una nuova calibrazione verificata.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 

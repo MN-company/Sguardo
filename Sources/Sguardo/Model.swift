@@ -6,6 +6,7 @@ import GazeCore
 
 private struct CameraDelivery: Sendable {
     let observation: Observation?
+    let alternate: Observation?
     let captureTime: Double?
     let deliveredAt: Double
 }
@@ -32,9 +33,18 @@ struct Tile: Identifiable {
     private var shadowFrames = 0, shadowCandidates = 0, shadowBaseline = 0
     private var shadowMissing = 0
     private var shadowLastReport: Double?
+    var pairedCollected: [Observation] = []
+    var pairedCalibration = PairedTrackerCalibration()
+    private var pairedProfile: PairedTrackerCalibration.Profile?
+    private var pairedFitEpoch = UUID()
+    private var pairedFitTask: Task<Void, Never>?
+    private var pairedReliability = 0.0
+    private var pairedFilter = AdaptiveFilter()
+    private var fusedDecoder = StreamingKeyDecoder()
+    private var pairedFrames = 0, fusedFrames = 0, fusedCandidates = 0
     let filterCutoff: Double
     var activeCalibrationProfile: CalibrationStore.Profile? {
-        filterCutoff == AdaptiveFilter.defaultCutoff ? camera.calibrationProfile : nil
+        !shadow && filterCutoff == AdaptiveFilter.defaultCutoff ? camera.calibrationProfile : nil
     }
     private var frameFence = FrameFence()
     private var staleGenerationFrames = 0
@@ -119,7 +129,7 @@ struct Tile: Identifiable {
                 "requested": "calibration", "current": machine.activity.label
             ])
         }
-        if started { advanceFrameFence() }
+        if started { advanceFrameFence(); invalidatePairedProfile() }
         return started
     }
 
@@ -167,7 +177,7 @@ struct Tile: Identifiable {
 
     /// Sets the mapping's worth from the machine's side, so `readiness` never drifts from it.
     func setMappingState(_ state: MappingState) {
-        if state != .ready { resetShadowDecoder() }
+        if state != .ready { resetShadowDecoder(); invalidatePairedProfile() }
         machine.setMapping(state)
         syncMappingFromMachine()
     }
@@ -299,7 +309,7 @@ struct Tile: Identifiable {
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         demo = arguments.contains("--demo")
-        shadow = arguments.contains("--shadow")
+        shadow = arguments.contains("--shadow") || arguments.contains("--dual-tracker-shadow")
         camera = Camera(arguments: arguments)
         if let index = arguments.firstIndex(of: "--pointer-filter"),
            arguments.indices.contains(index + 1) {
@@ -529,8 +539,8 @@ struct Tile: Identifiable {
             beginCalibration()
         }
         let mailbox = LatestValueMailbox<CameraDelivery>()
-        camera.onSample = { [weak self] observation, frameStart in
-            let delivery = CameraDelivery(observation: observation, captureTime: frameStart,
+        camera.onSample = { [weak self] observation, alternate, frameStart in
+            let delivery = CameraDelivery(observation: observation, alternate: alternate, captureTime: frameStart,
                                           deliveredAt: ProcessInfo.processInfo.systemUptime)
             guard mailbox.offer(delivery) else { return }
             Task { @MainActor in
@@ -550,7 +560,7 @@ struct Tile: Identifiable {
                     }
                     return
                 }
-                self.receive(entry.value.observation, frameStart: entry.value.captureTime, now: now)
+                self.receive(entry.value.observation, frameStart: entry.value.captureTime, now: now, alternate: entry.value.alternate)
             }
         }
         camera.onNeedsManualRetry = { [weak self] in
@@ -1047,6 +1057,7 @@ struct Tile: Identifiable {
         elapsed = 0
         calibrationProgress = 0
         collected.removeAll(keepingCapacity: true)
+        pairedCollected.removeAll(keepingCapacity: true)
         driftSamples.removeAll(keepingCapacity: true)
     }
 
@@ -1114,7 +1125,7 @@ struct Tile: Identifiable {
     /// Saves the personal model at most once a minute. Writing at frame rate would be a disk
     /// problem for a file that changes slowly, and every write is a chance to corrupt it.
     func persistPersonalIfNeeded(now: Double) {
-        guard now - lastPersonalSave > 60 else { return }
+        guard !shadow, !demo, now - lastPersonalSave > 60 else { return }
         lastPersonalSave = now
         personal.updatedAt = Date()
         PersonalStore.save(personal)
@@ -1132,7 +1143,7 @@ struct Tile: Identifiable {
     }
 
     func receive(_ o: Observation?, frameStart: Double? = nil,
-                 now: Double = ProcessInfo.processInfo.systemUptime) {
+                 now: Double = ProcessInfo.processInfo.systemUptime, alternate: Observation? = nil) {
         guard foreground, calibrationFailure == nil else { resetShadowDecoder(); return }
         // A paused calibration consumes nothing: no sample, no deadline, no repair, no timer.
         // Checked before anything else on purpose. A break is a break — the camera and the
@@ -1209,7 +1220,7 @@ struct Tile: Identifiable {
             // sat at point 1 with a live-looking progress bar — the user could not tell that
             // nothing was being recorded.
             if calibrationRetry == nil {
-                collect(o)
+                collect(o, alternate: alternate)
             } else if collected.isEmpty, stageStart == nil, now - lastRetryNotice > 3 {
                 lastRetryNotice = now
                 status = "Pausa prima di ripartire: la calibrazione ricomincia tra poco."
@@ -1406,7 +1417,7 @@ struct Tile: Identifiable {
         dwellDuration = duration
         if compareDecoders {
             observeShadow(time: o.time, raw: p, filtered: smoothed, masses: masses,
-                          neutral: neutral, stable: settled, duration: duration)
+                          neutral: neutral, stable: settled, duration: duration, alternate: alternate)
         }
         // While locked, a longer fixation on the tile arms the keyboard, so the eyes never
         // have to travel to the neutral strip. `accepted` already requires the same
@@ -1480,7 +1491,7 @@ struct Tile: Identifiable {
         progress = dwell.progress
     }
     private func resetShadowDecoder() {
-        streamingDecoder.invalidate()
+        streamingDecoder.invalidate(); fusedDecoder.invalidate(); pairedFilter.reset()
         shadowSignature = []
         shadowAnchor = nil; shadowPreviousPoint = nil
     }
@@ -1488,7 +1499,7 @@ struct Tile: Identifiable {
     /// Never calls select or modifies the production mapping, dwell or text. Only aggregate
     /// numeric counters are logged; neither tile labels nor key sequences are exported.
     private func observeShadow(time: Double, raw: Point, filtered: Point, masses: [Double],
-                               neutral: Bool, stable: Bool, duration: Double) {
+                               neutral: Bool, stable: Bool, duration: Double, alternate: Observation?) {
         guard isReady, !calibrating, !isPaused, !isRepairPage, !demo else {
             resetShadowDecoder(); return
         }
@@ -1513,17 +1524,77 @@ struct Tile: Identifiable {
                                              anchorValid: isReady, released: released && scores != nil,
                                              neutral: neutral, dwell: max(0.58, duration))
         if chosen != nil { shadowCandidates += 1; shadowAnchor = raw }
+        observeFused(time: time, primary: scores, primaryNeutral: neutral, alternate: alternate,
+                     duration: duration, tiles: currentTiles)
         if scores != nil { shadowPreviousPoint = raw }
         if shadowLastReport == nil { shadowLastReport = time }
         if let last = shadowLastReport, time - last >= 10 {
             DiagnosticLog.shared.info(.decision, "shadow_decoder_summary", [
                 "eligible_frames": shadowFrames, "missing_frames": shadowMissing,
                 "shadow_candidates": shadowCandidates, "baseline_activations": shadowBaseline,
-                "independent_experts": 1, "fusion_available": false
+                "independent_experts": pairedProfile == nil ? 1 : 2, "fusion_available": pairedProfile != nil,
+                "paired_frames": pairedFrames, "fused_frames": fusedFrames, "fusion_candidates": fusedCandidates
             ])
             shadowFrames = 0; shadowMissing = 0; shadowCandidates = 0; shadowBaseline = 0
+            pairedFrames = 0; fusedFrames = 0; fusedCandidates = 0
             shadowLastReport = time
         }
+    }
+
+    private func invalidatePairedProfile() {
+        pairedFitEpoch = UUID(); pairedFitTask?.cancel(); pairedFitTask = nil
+        pairedProfile = nil; pairedReliability = 0
+        fusedDecoder.invalidate(); pairedFilter.reset()
+    }
+
+    func launchPairedFit(primaryReliability: Double) {
+        guard camera.dualTrackerRequested else { return }
+        let data = pairedCalibration
+        let epoch = pairedFitEpoch
+        pairedFitTask?.cancel()
+        pairedFitTask = Task { [weak self] in
+            let candidate = await Task.detached(priority: .utility) { data.fit() }.value
+            guard let self, !Task.isCancelled, self.pairedFitEpoch == epoch,
+                  self.isReady, !self.calibrating else { return }
+            self.pairedProfile = candidate; self.pairedReliability = primaryReliability
+            DiagnosticLog.shared.info(.calibration, "paired_tracker_validation", [
+                "valid": candidate != nil, "rmse": candidate?.rmse ?? -1,
+                "worst_hit_rate": candidate?.reliability ?? 0,
+                "compact_supported": candidate?.compact ?? false
+            ])
+        }
+    }
+
+    private func observeFused(time: Double, primary: [Double]?, primaryNeutral: Bool,
+                              alternate: Observation?, duration: Double, tiles: [Tile]) {
+        guard camera.dualTrackerRequested, let profile = pairedProfile,
+              tiles.count != 9 || profile.compact else { fusedDecoder.invalidate(); return }
+        guard let alternate, alternate.time == time, let raw = profile.predict(alternate) else {
+            fusedDecoder.noteMissing(time: time); return
+        }
+        pairedFrames += 1
+        let smoothed = pairedFilter.update(raw, time: time)
+        guard let primary, (0...1).contains(raw.x), (0...1).contains(raw.y),
+              pairedFilter.isStationary || pairedFilter.currentSpeed < 0.45 else {
+            fusedDecoder.noteMissing(time: time); return
+        }
+        let uncertainty = CalibrationQuality.uncertainty(error: profile.rmse, jitter: pairedFilter.residualSpread)
+        let masses = regions.enumerated().map { index, region in
+            tiles[index].isEnabled ? region.mass(smoothed, sigma: uncertainty) : 0
+        }
+        let neutralMass = Region("neutral", 0, 0, 1, 0.36).mass(smoothed, sigma: uncertainty)
+        let other = masses + [neutralMass, max(0, 1-masses.reduce(0,+)-neutralMass)]
+        let scores = StreamingKeyDecoder.fuse([
+            .init(family: camera.primaryFamily, scores: primary, reliability: pairedReliability, quality: 1),
+            .init(family: camera.alternateFamily, scores: other, reliability: profile.reliability, quality: 1)
+        ], keyCount: masses.count)
+        if scores != nil { fusedFrames += 1 }
+        // Conservative initial experiment: both trackers must witness neutral release.
+        // Never reuse a primary-only movement witness as proof of secondary release.
+        if fusedDecoder.update(time: time, layout: shadowGeneration, keyCount: masses.count,
+                              scores: scores, anchorValid: isReady, released: false,
+                              neutral: primaryNeutral && CalibrationQuality.isNeutral(raw),
+                              dwell: max(0.58, duration)) != nil { fusedCandidates += 1 }
     }
 
 }

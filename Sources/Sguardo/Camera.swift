@@ -5,7 +5,7 @@ import GazeCore
 final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let session=AVCaptureSession()
     private let queue=DispatchQueue(label:"sguardo.camera",qos:.userInitiated)
-    var onSample: ((Observation?, Double?) -> Void)?
+    var onSample: ((Observation?, Observation?, Double?) -> Void)?
     var onStatus: ((String)->Void)?
     /// Fired when automatic recovery has given up, so the UI can offer a reachable retry.
     var onNeedsManualRetry: (() -> Void)?
@@ -19,6 +19,10 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var requested = false
     private var interrupted = false
     private var irisTracker: IrisLandmarks?
+    private var shadowIrisTracker: IrisLandmarks?
+    let dualTrackerRequested: Bool
+    var primaryFamily: String { usesExperimentalIris ? "mediapipe" : "vision" }
+    var alternateFamily: String { usesExperimentalIris ? "vision" : "mediapipe" }
     static let irisPreferenceKey = "useMediaPipeOnNextLaunch"
     static let multiFacePreferenceKey = SguardoSettings.acceptMultipleFaces
     static let eyeRefinementKey = SguardoSettings.eyeRefinement
@@ -45,6 +49,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         self.arguments = arguments
+        dualTrackerRequested = arguments.contains("--dual-tracker-shadow")
         if let i = arguments.firstIndex(of: "--capture-size"), arguments.indices.contains(i+1),
            let h = Int(arguments[i+1]), [480,720,1080].contains(h) { preferredHeight = h }
         else { preferredHeight = 720 }
@@ -102,7 +107,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             observers.append(center.addObserver(forName: name, object: session, queue: nil) { [weak self] note in
                 self?.queue.async {
                     guard let self else { return }
-                    self.onSample?(nil, nil)
+                    self.onSample?(nil, nil, nil)
                     switch note.name {
                     case AVCaptureSession.wasInterruptedNotification:
                         self.interrupted = true
@@ -132,7 +137,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     private func scheduleRecovery() {
-        onSample?(nil, nil)
+        onSample?(nil, nil, nil)
         guard retry == nil, !interrupted,
               AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         guard attempts < 3 else {
@@ -185,6 +190,20 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                                              ["runtime": irisRuntime.path])
                 onStatus?("MediaPipe non disponibile. Controlla runtime e modello, oppure riapri con Vision.")
                 return
+            }
+        }
+        shadowIrisTracker = nil
+        if dualTrackerRequested && !usesExperimentalIris {
+            let path: URL?
+            if let i = arguments.firstIndex(of: "--shadow-iris-runtime"),
+               arguments.indices.contains(i+1), arguments[i+1].hasPrefix("/") {
+                path = URL(fileURLWithPath: arguments[i+1], isDirectory: true)
+            } else { path = Self.installedRuntime }
+            if let path {
+                do { shadowIrisTracker = try IrisLandmarks(runtimeDirectory: path) }
+                catch { DiagnosticLog.shared.failure(.camera, "shadow_tracker_failed", error) }
+            } else {
+                DiagnosticLog.shared.warning(.camera, "shadow_tracker_unavailable")
             }
         }
         do {
@@ -271,13 +290,13 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         lastFrame = arrival
         guard let clock = session.synchronizationClock else {
             DiagnosticLog.shared.warning(.camera, "no_sync_clock")
-            onSample?(nil, nil); return
+            onSample?(nil, nil, nil); return
         }
         let age = CMTimeSubtract(CMClockGetTime(clock), sample.presentationTimeStamp).seconds
-        guard age.isFinite, age >= -0.02 else { onSample?(nil, nil); return }
+        guard age.isFinite, age >= -0.02 else { onSample?(nil, nil, nil); return }
         let t = arrival - max(0, age)
         guard age < 0.25, let buffer = CMSampleBufferGetImageBuffer(sample) else {
-            onSample?(nil, t)
+            onSample?(nil, nil, t)
             return
         }
         let observation: Observation?
@@ -291,21 +310,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 return
             }
         } else {
-            let coarse = VisionLandmarks.observation(
-                in: buffer, time: t,
-                preferLargestFace: UserDefaults.standard.bool(forKey: Self.multiFacePreferenceKey),
-                poseFromRectangles: UserDefaults.standard.bool(forKey: VisionLandmarks.poseFromRectanglesKey)
-            )
-            // Second pass on a tight, upscaled crop of the eyes. It can only add detail:
-            // if it finds nothing usable the coarse observation is returned unchanged.
-            if let coarse, UserDefaults.standard.bool(forKey: Self.eyeRefinementKey) {
-                let refined = RefinedLandmarks.refine(face: coarse, in: buffer, time: t)
-                observation = refined.observation
-                lastRefinement = refined.refined
-            } else {
-                observation = coarse
-                lastRefinement = false
-            }
+            observation = visionObservation(in: buffer, time: t)
         }
         if first {
             reportedFrames = true
@@ -319,6 +324,17 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             attempts = 0
             onStatus?(usesExperimentalIris ? "Webcam locale attiva · MediaPipe sperimentale." : "Webcam locale attiva · Vision.")
         }
+        var alternate: Observation?
+        if dualTrackerRequested {
+            if usesExperimentalIris { alternate = visionObservation(in: buffer, time: t) }
+            else if let tracker = shadowIrisTracker {
+                do { alternate = try tracker.observation(in: buffer, time: t) }
+                catch {
+                    DiagnosticLog.shared.failure(.camera, "shadow_tracker_failed", error)
+                    shadowIrisTracker = nil
+                }
+            }
+        }
         let finished = ProcessInfo.processInfo.systemUptime
         if finished - lastTimingLog >= 1 {
             lastTimingLog = finished
@@ -328,6 +344,26 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 "capture_to_delivery_ms": (max(0, finished - t) * 1000).rounded()
             ])
         }
-        onSample?(observation, t)
+        onSample?(observation, alternate, t)
+    }
+
+    private func visionObservation(in buffer: CVPixelBuffer, time t: Double) -> Observation? {
+        let observation: Observation?
+        let coarse = VisionLandmarks.observation(
+            in: buffer, time: t,
+            preferLargestFace: UserDefaults.standard.bool(forKey: Self.multiFacePreferenceKey),
+            poseFromRectangles: UserDefaults.standard.bool(forKey: VisionLandmarks.poseFromRectanglesKey)
+        )
+        // Second pass on a tight, upscaled crop of the eyes. It can only add detail:
+        // if it finds nothing usable the coarse observation is returned unchanged.
+        if let coarse, UserDefaults.standard.bool(forKey: Self.eyeRefinementKey) {
+            let refined = RefinedLandmarks.refine(face: coarse, in: buffer, time: t)
+            observation = refined.observation
+            lastRefinement = refined.refined
+        } else {
+            observation = coarse
+            lastRefinement = false
+        }
+        return observation
     }
 }
