@@ -33,5 +33,5 @@ if [[ "$MODE" == --neural ]]; then
     DATASETS+=("saccade=$OUT/saccade.jsonl")
 fi
 [[ ${#DATASETS[@]} -ge 2 ]] || { echo 'Fewer than two completed tracker exports'; exit 2; }
-"$PYTHON" scripts/research/paired_eval.py "${DATASETS[@]}" --out "$OUT/summary.json" --mlp
+"$PYTHON" scripts/research/paired_eval.py "${DATASETS[@]}" --out "$OUT/summary.json" --mlp --direct
 printf 'Numeric comparison: %s\nRaw feature data stays in the session directory. Do not upload it automatically.\n' "$OUT/summary.json"
