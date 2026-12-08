@@ -51,6 +51,7 @@ extension Model {
         isPaused = false
         targets = CalibrationQuality.calibrationGrid
         target = targets[0]
+        _ = enterCalibrationStage(.grid(point: 0, total: targets.count))
         if let notice = pendingLoadNotice {
             status = notice
             pendingLoadNotice = nil
@@ -117,6 +118,31 @@ extension Model {
             return "In pausa · Spazio per riprendere la verifica · Esc per annullare"
         default:
             return "In pausa · Spazio per riprendere · Esc per annullare"
+        }
+    }
+
+    /// A delayed retry that respects whatever the user did in the meantime.
+    ///
+    /// All three retry sites slept and then called `beginCalibration()` unconditionally. If the
+    /// user pressed "Ricalibra" during the wait, the retry arrived at a machine already inside a
+    /// calibration and was **refused in silence** — the same class of bug as the "restarts in 4
+    /// seconds" that never came. This helper checks the state it finds and says what it did.
+    ///
+    /// A retry is also abandoned if the user has moved on deliberately: if a calibration or a
+    /// diagnostic is running, that is the newer instruction and it wins.
+    private func scheduleRetry(after seconds: Double, reason: String) {
+        calibrationRetry?.cancel()
+        calibrationRetry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard let self else { return }
+            guard self.machine.activity == .idle else {
+                DiagnosticLog.shared.info(.calibration, "retry_skipped", [
+                    "reason": reason, "current": self.machine.activity.label
+                ])
+                return
+            }
+            DiagnosticLog.shared.info(.calibration, "retry_fired", ["reason": reason])
+            self.beginCalibration()
         }
     }
 
@@ -198,6 +224,7 @@ extension Model {
 
     private func showDriftTarget(_ index: Int) {
         target = DriftCheck.targets[index]
+        _ = enterCalibrationStage(.drift(anchor: index, total: DriftCheck.targets.count))
         calibrationMessage = "Controllo deriva \(index + 1)/\(DriftCheck.targets.count) • guarda il punto"
     }
 
@@ -292,7 +319,9 @@ extension Model {
             driftTransform = DriftSchedule.correctedTransform(current: driftTransform, measured: correction)
             driftSchedule.markAnchored(at: ProcessInfo.processInfo.systemUptime)
             personal.recordDrift(Point(correction.tx, correction.ty))
-            readiness = .ready
+            // Through the machine: a direct write to `readiness` here could disagree with
+            // `machine.mapping`, and selection reads both.
+            setMappingState(.ready)
             status = "Deriva verificata su tre punti. \(correction.summary)"
             DiagnosticLog.shared.info(.calibration, "drift_transform", [
                 "scale": correction.scale, "rotation_deg": correction.rotation * 180 / .pi,
@@ -386,6 +415,9 @@ extension Model {
             index += 1
             if index < targets.count {
                 target = targets[index]
+                _ = enterCalibrationStage(validation
+                    ? .verifying(point: index, total: targets.count)
+                    : .grid(point: index, total: targets.count))
                 calibrationMessage = "\(validation ? "Verifica indipendente" : "Calibrazione") \(index + 1)/\(targets.count) • guarda il punto"
                 return
             }
@@ -434,10 +466,7 @@ extension Model {
             // will amplify noise.
             status = "Troppi punti raccolti in movimento (\(dropped) su \(rows.count)): la calibrazione non è affidabile."
             calibrationMessage = "Restiamo fermi mentre il punto è fermo. Riprovo tra poco."
-            calibrationRetry = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                self?.beginCalibration()
-            }
+            scheduleRetry(after: 5, reason: "punti instabili, troppi da scartare")
             return true
         } else {
             guard calibration.fitRobust(rows, penaltyShape: penalties,
@@ -485,10 +514,8 @@ extension Model {
                 "inlier_fraction": calibration.diagnostics?.inlierFraction ?? -1
             ])
             retriedFitPoint = nil
-            calibrationRetry = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                self?.beginCalibration()
-            }
+            scheduleRetry(after: 5, reason: "mappa degenere")
+
             return true
         }
         // Collection quality, point by point. This is the number that was missing when the fit
@@ -571,6 +598,7 @@ extension Model {
         index = 0
         targets = CalibrationQuality.targets
         target = targets[0]
+        _ = enterCalibrationStage(.verifying(point: 0, total: targets.count))
         calibrationMessage = "Verifica indipendente 1/\(targets.count) • guarda il punto"
     }
 
@@ -677,10 +705,7 @@ extension Model {
             // the app sat on "nuova calibrazione tra 4 secondi" for ever. That is the exact
             // failure the user reported as "I cannot get past the calibration".
             endCalibrationActivity(savedMappingAvailable: false)
-            calibrationRetry = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(4)) } catch { return }
-                self?.beginCalibration()
-            }
+            scheduleRetry(after: 4, reason: "calibrazione non superata")
             return
         }
         // The one place a calibration becomes usable. The machine states it, so no other path

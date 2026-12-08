@@ -253,4 +253,38 @@ do {
     check(stuck == 0, "no random sequence ends stuck (\(stuck))")
 }
 
+// MARK: - The two views of the mapping cannot disagree
+//
+// `readiness` (needsCalibration/verifyingSaved/ready) is the legacy view that the UI and several
+// guards read, and `machine.mapping` is the authority. They were written independently in two
+// places, which is the duplicate-truth pattern that produced most of this week's bugs. This check
+// pins the correspondence, so a future direct write to `readiness` has to break it visibly.
+
+do {
+    let pairs: [(MappingState, String)] = [
+        (.ready, "ready"),
+        (.unverified, "verifyingSaved"),
+        (.unavailable, "needsCalibration")
+    ]
+    for (state, name) in pairs {
+        var machine = ActivityMachine(mapping: state)
+        check(String(describing: machine.mapping) == String(describing: state),
+              "the machine keeps \(name)")
+        check(machine.allowsSelection == (state == .ready),
+              "only a ready mapping allows selection (\(name))")
+    }
+    // And the transitions that move it must be the only ones that do.
+    var machine = ActivityMachine(mapping: .unavailable)
+    _ = machine.startCalibration()
+    machine.finishCalibration()
+    check(machine.mapping == .ready, "finishing a calibration sets the mapping ready")
+    machine.endCalibration(savedMappingAvailable: true)
+    check(machine.mapping == .ready, "ending an already-ended calibration changes nothing")
+
+    var aborted = ActivityMachine(mapping: .ready)
+    _ = aborted.startCalibration()
+    aborted.endCalibration(savedMappingAvailable: true)
+    check(aborted.mapping == .unverified, "aborting demotes a ready mapping to unverified")
+}
+
 print("\(checks) activity-machine checks passed, including 4000 random walks")

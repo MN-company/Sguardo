@@ -181,6 +181,10 @@ struct Tile: Identifiable {
     /// Region chosen by the last activation, and where the gaze was when it fired.
     /// Release is measured from that point, so the user does not have to travel back to the
     /// neutral strip after every selection — a nudge to the next key is enough.
+    /// What was chosen last, for the visual echo. `selectionToken` increments so choosing the
+    /// same key twice still animates.
+    @Published private(set) var lastSelectionEcho: String?
+    @Published private(set) var selectionToken = 0
     private var lastSelectedTile: Int?
     private var lastSelectionPoint: Point?
     /// When the last tile fired. Used to expire the repeat block even if the gaze stays on
@@ -428,7 +432,8 @@ struct Tile: Identifiable {
             layout = saved.layout
             precision = saved.precision
             residualField = saved.residualField
-            readiness = .verifyingSaved
+            // A saved profile is *unverified* until this session's geometry has checked it.
+            setMappingState(.unverified)
             beginDriftCheck(checkingSavedCalibration: true)
             status = "Verifica rapida della calibrazione salvata."
             stats.log("calibration_loaded", ["layout": saved.layoutRaw, "fit_error": round(calibration.error * 10000) / 10000])
@@ -1195,6 +1200,8 @@ struct Tile: Identifiable {
                                      released: released, neutral: neutral,
                                      armingDuration: armingDuration), let tile = Int(action) {
             lastSelectedTile = tile
+            lastSelectionEcho = tiles.indices.contains(tile) ? tiles[tile].title : nil
+            selectionToken += 1
             lastSelectionPoint = p
             lastSelectionTime = o.time
             qualityTracker.recordSelection(at: o.time, confirmed: true)

@@ -122,23 +122,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 struct Board: View {
     @ObservedObject var model: Model
-    private func tileContents(_ tile: Tile) -> some View {
-        VStack(spacing: 12) {
-            Text(tile.title).font(.system(size: 30, weight: .semibold)).multilineTextAlignment(.center)
-            Text(tile.subtitle).font(.system(size: 17)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            ProgressView(value: model.hover == tile.id ? model.progress : 0)
-                .tint(.cyan).frame(maxWidth: 200)
-                .accessibilityHidden(true)
-            Circle()
-                .fill(model.hover == tile.id ? Color.cyan : Color.white.opacity(0.45))
-                .frame(width: 9, height: 9)
-                .overlay(Circle().stroke(Color.black.opacity(0.4), lineWidth: 1))
-                .accessibilityHidden(true)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-    }
     private func statusPill(_ text: String, active: Bool) -> some View {
         let fill: Color = active ? Color.cyan.opacity(0.22) : Color.white.opacity(0.08)
         let foreground: Color = active ? .cyan : Color.secondary
@@ -239,83 +222,10 @@ struct Board: View {
         }
     }
 
-    @ViewBuilder
     private func calibrationLayer(in size: CGSize) -> some View {
-        // On the white background the text has to invert, or it disappears. The target keeps
-        // its cyan but a dark outline: cyan on white is 1.5:1, unusable alone.
-        let onWhite = model.calibrationUsesWhiteBackground
-        VStack(alignment: .leading, spacing: 6) {
-            Text(model.guidedActive ? "Sguardo / prova guidata" :
-                 (model.motionActive ? "Sguardo / verifica movimento" : "Sguardo / calibrazione locale"))
-                .font(.headline)
-                .foregroundStyle(onWhite ? Color.black : Color.white)
-            Text(model.calibrationMessage).font(.title3).lineLimit(2)
-                .foregroundStyle(onWhite ? Color.black : Color.white)
-            Text(model.foreground ? model.status
-                 : "Torna a Sguardo per riprendere la calibrazione.")
-                .font(.caption)
-                .foregroundStyle(onWhite ? Color(white: 0.25) : Color.secondary)
-                .lineLimit(4)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(model.calibrationPaused
-                 ? "In pausa · Spazio riprende · Esc annulla"
-                 : "Spazio mette in pausa · Esc annulla")
-                .font(.caption)
-                .foregroundStyle(onWhite ? Color(white: 0.45) : Color(white: 0.6))
-            if model.showDiagnostics && model.foreground {
-                Text(model.diagnosticsLabel).font(.caption).monospacedDigit()
-            }
-        }
-        .padding(20)
-        if model.guidedActive {
-            // The guided test drives its own target across the board.
-            Circle()
-                .fill(.cyan)
-                .frame(width: 28, height: 28)
-                .overlay(Circle().stroke(.white.opacity(0.6), lineWidth: 2))
-                .position(x: size.width * model.guidedTarget.x, y: size.height * model.guidedTarget.y)
-                .accessibilityLabel("Punto della prova guidata")
-        } else if model.pursuitActive || model.motionActive {
-            // A moving dot, not a static ring: the eye must follow it to expose the lag.
-            //
-            // During calibration this is the saccade pass: the dot *jumps* between grid points
-            // and holds, five across then the next row and back, then the two diagonals. Every
-            // point already visited is shown faintly, so the eye can see where it is going and
-            // the pass reads as a path rather than as a dot that teleports.
-            ForEach(Array(MotionCheck.saccadePoints.enumerated()), id: \.offset) { index, point in
-                Circle()
-                    .fill(model.calibrationUsesWhiteBackground
-                          ? Color.black.opacity(0.12) : Color.cyan.opacity(0.18))
-                    .frame(width: 7, height: 7)
-                    .position(x: size.width * point.x, y: size.height * point.y)
-                    .allowsHitTesting(false)
-                    .opacity(model.pursuitActive ? 1 : 0)
-                    .accessibilityHidden(true)
-            }
-            Circle()
-                .fill(.cyan)
-                .frame(width: 26, height: 26)
-                .overlay(Circle().stroke(.white.opacity(0.5), lineWidth: 2))
-                .position(x: size.width * model.target.x, y: size.height * model.target.y)
-                .accessibilityLabel("Punto da seguire")
-        } else {
-            calibrationTarget
-                .position(x: size.width * model.target.x, y: size.height * model.target.y)
-        }
-    }
-
-    private var calibrationTarget: some View {
-        Circle()
-            .stroke(model.calibrationUsesWhiteBackground ? Color.black.opacity(0.12) : .cyan.opacity(0.2),
-                    lineWidth: 14)
-            .frame(width: 58, height: 58)
-            .overlay(
-                Circle()
-                    .trim(from: 0, to: model.calibrationProgress)
-                    .stroke(.cyan, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            )
-            .overlay(Circle().fill(.cyan).frame(width: 18, height: 18))
+        // Delegated to `CalibrationOverlay`, which puts the state at the fixation point instead
+        // of in the top-left corner the user has to look away from.
+        CalibrationOverlay(model: model, size: size)
     }
 
     @ViewBuilder
@@ -323,7 +233,11 @@ struct Board: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             composition
-            hintLine
+            // The confirmation of the last choice, next to the draft it belongs to.
+            HStack(spacing: 10) {
+                SelectionEcho(text: model.lastSelectionEcho, token: model.selectionToken)
+                hintLine
+            }
             statusLine
             if model.showDiagnostics && model.foreground {
                 Text(model.diagnosticsLabel).font(.caption).monospacedDigit()
@@ -341,16 +255,26 @@ struct Board: View {
     }
 
     private var composition: some View {
+        // The draft is the thing the user is *making*. It was a 74-point scroll box at the very
+        // top of a 32%-height header, above the tiles, which for a gaze user means looking away
+        // from the keyboard to check the result — repeatedly, and every check costs a saccade
+        // back down. It is now the largest text on the board, and the most recent line is
+        // anchored so the eye finds the caret without searching.
         ScrollViewReader { reader in
             ScrollView {
                 Text(model.text.isEmpty ? "La composizione appare qui." : model.text + "\u{200B}")
-                    .font(.system(size: 28, weight: .medium))
+                    .font(.system(size: 34, weight: .medium, design: .default))
+                    .tracking(0.5)
+                    .foregroundStyle(model.text.isEmpty ? Color.secondary : Color.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
                     .id("composition")
             }
-            .frame(height: 74)
+            .frame(height: 96)
             .onChange(of: model.text) { _, _ in
-                reader.scrollTo("composition", anchor: .bottom)
+                withAnimation(.easeOut(duration: 0.12)) {
+                    reader.scrollTo("composition", anchor: .bottom)
+                }
             }
         }
     }
@@ -404,16 +328,24 @@ struct Board: View {
         // between tiles, and VoiceOver gets an explicit named action.
         Group {
             if tile.isEnabled {
-                Button { model.select(index) } label: { tileContents(tile) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(tile.title)
-                    .accessibilityHint(tile.subtitle)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction(named: "Seleziona") { model.select(index) }
-                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [])
-                    .disabled(model.calibrating)
+                Button { model.select(index) } label: {
+                    GazeTile(tile: tile, region: region,
+                             progress: model.hover == tile.id ? model.progress : 0,
+                             isSnapped: model.isSnapped(indexFor: tile.id),
+                             isArmed: !model.isDwellLocked,
+                             onWhite: model.calibrating && model.calibrationUsesWhiteBackground)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tile.title)
+                .accessibilityHint(tile.subtitle)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction(named: "Seleziona") { model.select(index) }
+                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [])
+                .disabled(model.calibrating)
             } else {
-                tileContents(tile)
+                GazeTile(tile: tile, region: region, progress: 0, isSnapped: false,
+                         isArmed: false,
+                         onWhite: model.calibrating && model.calibrationUsesWhiteBackground)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(tile.title)
                     .accessibilityHint(tile.subtitle)
@@ -421,25 +353,8 @@ struct Board: View {
             }
         }
         .frame(width: size.width * region.w, height: size.height * region.h)
-        .background(RoundedRectangle(cornerRadius: 24).fill(tileFill(for: tile)))
-        .overlay(RoundedRectangle(cornerRadius: 24).stroke(tileStroke(for: tile),
-                                                          lineWidth: model.hover == tile.id ? 2 : 1.5))
         .position(x: size.width * (region.x + region.w / 2),
                   y: size.height * (region.y + region.h / 2))
-    }
-
-    private func tileFill(for tile: Tile) -> Color {
-        if model.hover == tile.id { return Color.cyan.opacity(0.18) }
-        if model.isSnapped(indexFor: tile.id) { return Color.cyan.opacity(0.10) }
-        return Color.white.opacity(0.055)
-    }
-
-    private func tileStroke(for tile: Tile) -> Color {
-        // 0.12 white gave 1.36:1 on the background: the bottom edge of a key was invisible.
-        // The border is the target, so it is the one element that must clear 3:1.
-        if model.hover == tile.id { return .cyan }
-        if model.isSnapped(indexFor: tile.id) { return Color.cyan.opacity(0.55) }
-        return Color.white.opacity(0.38)
     }
 
     @ViewBuilder
