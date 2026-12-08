@@ -627,7 +627,10 @@ public struct Dwell {
         // The block on the last activated key is cleared as soon as the caller reports the
         // gaze has left that key (or reached the neutral strip). Leaving and coming back is
         // a deliberate repeat, and it is allowed.
-        if released == true { blockKey = nil }
+        // Legacy callers do not supply a geometry witness: their documented neutral
+        // gesture must release the previous key. Explicit-geometry callers still need
+        // their own release signal; a missing/ambiguous observation is not a release.
+        if released == true || (!callerSuppliesRelease && inNeutral) { blockKey = nil }
 
         if locked {
             // Two ways to arm, and the second one is the fatigue fix.
