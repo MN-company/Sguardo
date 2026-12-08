@@ -2010,6 +2010,14 @@ do {
         return samples
     }
 
+    // Real collector windows discard all transition pairs; gain must use fixation centroids.
+    let settled = saccadeSamples(latency: 0.067, gain: 0.88).filter {
+        let phase = $0.time.truncatingRemainder(dividingBy: MotionCheck.saccadeHop)
+        return phase > MotionCheck.saccadeSettle && phase < MotionCheck.saccadeHop - 0.04
+    }
+    let gain = MotionCheck.settledSaccadeGain(samples: settled)
+    check(gain.map { abs($0 - 0.88) < 0.04 } ?? false, "settled gain recovers known under-shoot across intentional gaps")
+    check(MotionCheck.settledSaccadeGain(samples: Array(settled.prefix(10))) == nil, "insufficient settled coverage cannot correct gain")
     let exact = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0, gain: 1))
     check(exact.isValid, "a clean saccade pass is measured (\(exact.summary))")
     check(exact.latency < 0.040, String(format: "no invented latency (%.0f ms)", exact.latency * 1000))

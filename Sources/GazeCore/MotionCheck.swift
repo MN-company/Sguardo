@@ -234,8 +234,7 @@ public struct MotionCheck {
 
         public var summary: String {
             guard isValid else { return "Ritardo non misurato" }
-            if latency < 0.045 { return String(format: "Ritardo %.0f ms · nella norma", latency * 1000) }
-            return String(format: "Ritardo %.0f ms · la webcam consegna fotogrammi vecchi", latency * 1000)
+            return String(format: "Ritardo osservato %.0f ms · risposta oculare e pipeline", latency * 1000)
         }
     }
 
@@ -325,6 +324,48 @@ public struct MotionCheck {
         return SaccadeResult(latency: latency, agreement: best.score,
                              usableFraction: usableFraction, isValid: valid,
                              samples: reportedSpeed.count)
+    }
+
+    /// Fit a scalar gain to settled fixation centroids, not adjacent frame velocities.
+    /// Long gaps between fixations are intentional. Equal weight per visit avoids FPS bias.
+    /// Returns nil for insufficient coverage, poor fit or a frozen/invalid signal.
+    public static func settledSaccadeGain(samples: [(time: Double, target: Point, reported: Point)]) -> Double? {
+        var groups: [(target: Point, points: [Point])] = []
+        var previousTime = -Double.infinity
+        for sample in samples {
+            guard sample.time.isFinite, sample.time > previousTime,
+                  sample.target.x.isFinite, sample.target.y.isFinite,
+                  sample.reported.x.isFinite, sample.reported.y.isFinite else { return nil }
+            previousTime = sample.time
+            if groups.last?.target != sample.target { groups.append((sample.target, [])) }
+            groups[groups.count - 1].points.append(sample.reported)
+        }
+        let visits = groups.compactMap { group -> (target: Point, reported: Point)? in
+            guard group.points.count >= 3 else { return nil }
+            let xs = group.points.map(\.x).sorted(), ys = group.points.map(\.y).sorted()
+            return (group.target, Point(xs[xs.count / 2], ys[ys.count / 2]))
+        }
+        guard visits.count >= 8 else { return nil }
+        let n = Double(visits.count)
+        let tx = visits.map { $0.target.x }.reduce(0, +) / n
+        let ty = visits.map { $0.target.y }.reduce(0, +) / n
+        let rx = visits.map { $0.reported.x }.reduce(0, +) / n
+        let ry = visits.map { $0.reported.y }.reduce(0, +) / n
+        var energyX = 0.0, energyY = 0.0, covariance = 0.0
+        for visit in visits {
+            let x = visit.target.x - tx, y = visit.target.y - ty
+            energyX += x*x; energyY += y*y
+            covariance += x*(visit.reported.x-rx) + y*(visit.reported.y-ry)
+        }
+        guard energyX / n > 0.015, energyY / n > 0.015 else { return nil }
+        let gain = covariance / (energyX + energyY)
+        guard gain.isFinite, gain > 0.75, gain < 1.35 else { return nil }
+        let error = visits.reduce(0.0) { sum, visit in
+            let expected = Point(rx + gain*(visit.target.x-tx), ry + gain*(visit.target.y-ty))
+            return sum + pow(expected.distance(visit.reported), 2)
+        }
+        guard sqrt(error/n) < 0.08 else { return nil }
+        return gain
     }
 
     private struct Complex { var real: Double; var imaginary: Double }

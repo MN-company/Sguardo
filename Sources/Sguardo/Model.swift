@@ -426,6 +426,7 @@ struct Tile: Identifiable {
     @Published var pursuitResult: MotionCheck.SaccadeResult?
     @Published var pursuitNote = ""
     var pursuitSamples: [(time: Double, target: Point, reported: Point)] = []
+    var pursuitMotionSamples: [(time: Double, target: Point, reported: Point)] = []
     var pursuitStart: Double?
     /// When the moving pass began, on the wall clock. The dot's animation is driven by this and
     /// not by frame arrival, so a camera stall cannot freeze the stimulus.

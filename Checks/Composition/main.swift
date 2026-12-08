@@ -599,7 +599,10 @@ private func checkSimulatedGaze(_ model: Model) {
     model.beginDriftCheck(checkingSavedCalibration: true)
     for _ in 0..<90 where model.driftAnchor == 0 { frame(DriftCheck.targets[0]) }
     precondition(model.driftAnchor == 1, "the second anchor follows the first")
-    // Stay on the wrong target for the remaining anchors: the witness must reject the result.
+    // Stay on the wrong target: the first failure retries the same saved profile once.
+    for _ in 0..<240 where model.driftAttempts == 1 { frame(DriftCheck.targets[0]) }
+    precondition(model.driftAttempts == 2 && model.recheckingSavedCalibration && model.calibrating,
+                 "saved profile keeps its identity and gets exactly one retry")
     hold(DriftCheck.targets[0], frames: 400)
     // Failed saved verification ends the flow and retains the result. It never schedules
     // an unsolicited full calibration or permits typing with the unverified mapping.
@@ -758,6 +761,8 @@ private func checkSimulatedGaze(_ model: Model) {
         // produces no sample, which is exactly the `frames_seen 0, samples 0` failure.
         precondition(!model.pursuitSamples.isEmpty,
                      "the moving phase records samples, not just frames (\(model.pursuitSamples.count))")
+        precondition(model.pursuitMotionSamples.count > model.pursuitSamples.count,
+                     "continuous trace includes transitions excluded from settled gain samples")
         model.cancelPursuitPhase()
         if model.calibrating { model.abortCalibration() }
         model.preferences.pursuitPhaseEnabled = false

@@ -160,6 +160,8 @@ extension Model {
             // dot that has moved on, and the samples either side of the break would describe two
             // different phases of one motion.
             pursuitSamples.removeAll(keepingCapacity: true)
+            pursuitMotionSamples.removeAll(keepingCapacity: true)
+            pursuitFramesSeen = 0
             pursuitStart = nil
             pursuitFilter.reset()
             pursuitStartedAt = ProcessInfo.processInfo.systemUptime
@@ -212,6 +214,7 @@ extension Model {
         }
         resetTracking()
         recheckingSavedCalibration = checkingSavedCalibration
+        driftAttempts = 0
         driftAnchor = 0
         firstAnchorSamples.removeAll()
         driftAnchors.removeAll()
@@ -322,11 +325,14 @@ extension Model {
             // would make the machine declare the mapping unavailable, which is the "app forgot
             // my calibration for no reason" failure.
             status = "Verifica non riuscita. Riprovo una volta: guarda ogni punto e tieni la testa ferma."
+            recheckingSavedCalibration = true
+            driftAttempts += 1
             resetDriftStage()
             return
         } else {
             endCalibrationActivity(savedMappingAvailable: checkingSavedCalibration)
         }
+        driftAttempts = 0
         if let correction {
             // A similarity transform, applied whole: scale, rotation, translation. Replacing
             // rather than blending is measured — blending leaves half the drift in place and
@@ -375,7 +381,7 @@ extension Model {
         driftFramesSeen = 0
         driftRejections.removeAll()
         driftFilter.reset()
-        driftSchedule.markAnchored(at: ProcessInfo.processInfo.systemUptime)
+        stageStart = nil
         showDriftTarget(0)
         armDriftTimeout()
     }
