@@ -155,6 +155,105 @@ class TemporalDecoder:
         return None
 
 
+class BoundedBayesianDecoder:
+    """Experimental time-aware Markov filter with bounded missing-frame pause.
+    No clock credit on either side of a missing frame; ambiguity resets the
+    candidate. Outside/neutral never activate a key. Drift invalidation locks
+    the decoder until a new explicit neutral release.
+    """
+    def __init__(self, dwell=.58, max_gap=.15, require_release=False):
+        self.dwell = dwell
+        self.max_gap = max_gap
+        self.reset(require_release)
+
+    def reset(self, require_release=True):
+        self.posterior = np.full(len(LABELS), 1 / len(LABELS))
+        self.last = self.last_valid = None
+        self.candidate, self.elapsed = None, 0.
+        self.neutral_elapsed = 0.
+        self.was_neutral = False
+        self.latched = require_release
+        self.previous_valid = False
+
+    def update(self, time, p, anchor_valid=True):
+        if not anchor_valid:
+            self.reset(True)
+            return None
+        if not math.isfinite(time) or (self.last is not None and time <= self.last):
+            return None
+        dt = 0. if self.last is None else time - self.last
+        self.last = time
+        if dt > self.max_gap:
+            self.reset(self.latched)
+            self.last = time
+            dt = 0.
+        p = normalized_evidence(p)
+        if p is None:
+            self.previous_valid = False
+            self.neutral_elapsed = 0.
+            self.was_neutral = False
+            if self.last_valid is None or time - self.last_valid > self.max_gap:
+                self.candidate, self.elapsed = None, 0.
+                self.posterior[:] = 1 / len(LABELS)
+            return None
+        if self.last_valid is not None and time - self.last_valid > self.max_gap:
+            self.candidate, self.elapsed = None, 0.
+            self.posterior[:] = 1 / len(LABELS)
+        # Uniform-transition Markov model, with tempered likelihood for
+        # correlated frame scores. Scores are not calibrated emissions.
+        persistence = math.exp(-dt / .12) if dt > 0 else .7
+        prior = persistence * self.posterior + (1-persistence) / len(LABELS)
+        self.posterior = softmax(np.log(prior) + .75 * np.log(np.maximum(p, 1e-8)))
+        current, posterior = choose(p), choose(self.posterior)
+        credit = dt if self.previous_valid else 0.
+        self.previous_valid = True
+        self.last_valid = time
+        if current == posterior == 'neutral':
+            self.neutral_elapsed += credit if self.was_neutral else 0.
+            self.was_neutral = True
+            if self.neutral_elapsed >= .14:
+                self.latched = False
+        else:
+            self.neutral_elapsed, self.was_neutral = 0., False
+        key = current if current in KEYS and current == posterior else None
+        self.elapsed = self.elapsed + credit if key is not None and key == self.candidate else 0.
+        self.candidate = key
+        if key is not None and not self.latched and self.elapsed >= self.dwell:
+            self.latched = True
+            return key
+        return None
+
+
+def normalized_evidence(p):
+    if p is None:
+        return None
+    p = np.asarray(p, dtype=float)
+    if p.shape != (len(LABELS),) or not np.isfinite(p).all() or np.min(p) < 0 or np.max(p) <= 0:
+        return None
+    p = p / np.max(p)
+    return p / p.sum()
+
+
+def adaptive_fuse(items):
+    """Reliability-gated MoE: training-only CV weights times current margin.
+    Two confident agreeing experts minimum; confident dissent vetoes. Weak
+    experts abstain rather than dilute strong evidence. No claimed independence.
+    """
+    votes = []
+    for p, reliability in items:
+        p = normalized_evidence(p)
+        if p is None or not math.isfinite(reliability) or reliability <= 0:
+            continue
+        winner = choose(p)
+        if winner is None:
+            continue
+        top = np.sort(p)[-2:]
+        votes.append((p, reliability * float(top[1] - top[0]), winner))
+    if len(votes) < 2 or len({v[2] for v in votes}) != 1:
+        return None
+    return np.average([v[0] for v in votes], axis=0, weights=[v[1] for v in votes])
+
+
 def adaptive_order(points, x, geometric):
     """Offline simulation: observe features only after choosing their target."""
     chosen = nested_order(points)[:9]
@@ -183,14 +282,14 @@ def fuse(items):
     return np.average([p for p, _ in usable], axis=0, weights=[w for _, w in usable])
 
 
-def score(rows, predictions):
+def score(rows, predictions, decoder_type=TemporalDecoder):
     counts = {k: Counter(total=0, correct=0, wrong_key=0, abstain=0) for k in LABELS}
     episodes = Counter(total=0, correct=0, wrong_key=0, no_activation=0, non_key_total=0, false_activation=0, correct_non_key_rejection=0)
     for group in groups(rows):
         if group[0]['phase'] != 'validation':
             continue
         truth = label((group[0]['x'], group[0]['y']))
-        decoder, activations = TemporalDecoder(), []
+        decoder, activations = decoder_type(), []
         for r in sorted(group, key=lambda r: r['time']):
             p = predictions.get(r['frame']); dest = choose(p)
             c = counts[truth]; c['total'] += 1
@@ -248,16 +347,20 @@ def run(datasets):
                         out[k] = spatial_evidence(p,sigma) if p is not None else None
                     return score(rows,out)
                 results[name].append({'n': n, 'order': mode, 'training_cv_accuracy': cv, **score(rows, pred),
+                                      'bounded_bayesian': score(rows, pred, BoundedBayesianDecoder),
                                       'ridge': {'cv_rmse': err, 'lambda': lam, **spatial_predictions(ridge,err)},
                                       'kernel_ridge': {'cv_rmse': kerr, 'length': length, 'lambda': penalty, **spatial_predictions(kernel,kerr)}})
                 if mode == "geometric":
                     experts.setdefault((mode, n), []).append((pred, cv))
-    mixtures = []
+    mixtures = []; adaptive_mixtures = []
     for (mode, n), members in experts.items():
         if len(members) < 2: continue
         pred = {k: fuse([(p.get(k), w) for p, w in members]) for k, r in ref.items() if r['phase'] == 'validation'}
         mixtures.append({'n': n, 'order': mode, 'experts': len(members), **score(ref, pred)})
-    return {'schema': 1, 'note': 'Experimental 4-key classifier; scores are not calibrated probabilities. Dwell is isolated-fixation simulation, not measured typing. Adaptive ordering is retrospective. No promotion without independent session.', 'trackers': results, 'agreement_mixtures': mixtures}
+        adaptive = {k: adaptive_fuse([(p.get(k), w) for p, w in members]) for k, r in ref.items() if r['phase'] == 'validation'}
+        adaptive_mixtures.append({'n': n, 'order': mode, 'experts': len(members), **score(ref, adaptive),
+                                  'bounded_bayesian': score(ref, adaptive, BoundedBayesianDecoder)})
+    return {'schema': 1, 'note': 'Experimental 4-key classifier; scores are not calibrated probabilities. Dwell is isolated-fixation simulation, not measured typing. Adaptive ordering is retrospective. No promotion without independent session.', 'trackers': results, 'agreement_mixtures': mixtures, 'adaptive_mixtures': adaptive_mixtures}
 
 
 def main():
