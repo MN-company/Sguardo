@@ -17,6 +17,30 @@ final class CoreTests: XCTestCase {
         for i in 115..<160 { if d.update("a",time:Double(i)/30) != nil { hits+=1 } }
         XCTAssertEqual(hits,2)
     }
+    func testExplicitGeometryMustReleaseBlockedKey() {
+        var dwell = Dwell()
+        var hits = 0
+        for i in 0..<15 {
+            _ = dwell.update(nil, time: Double(i)/30, released: true, neutral: true)
+        }
+        for i in 15..<60 {
+            if dwell.update("a", time: Double(i)/30, released: false, neutral: false) != nil { hits += 1 }
+        }
+        XCTAssertEqual(hits, 1)
+        for i in 60..<75 {
+            _ = dwell.update(nil, time: Double(i)/30, released: false, neutral: false)
+        }
+        for i in 75..<120 {
+            if dwell.update("a", time: Double(i)/30, released: false, neutral: false) != nil { hits += 1 }
+        }
+        XCTAssertEqual(hits, 1, "Missing evidence must not release a blocked key")
+        _ = dwell.update(nil, time: 120.0/30, released: true, neutral: true)
+        for i in 121..<166 {
+            if dwell.update("a", time: Double(i)/30, released: false, neutral: false) != nil { hits += 1 }
+        }
+        XCTAssertEqual(hits, 2, "Verified geometry release permits deliberate repeat")
+    }
+
     func testDwellInterrupted() {
         var d=Dwell()
         _=d.update("a",time:0); _=d.update("a",time:0.1)
