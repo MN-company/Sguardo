@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(FoundationModels)
 import FoundationModels
+#endif
 
 /// Context-aware completion *while writing*, which is what the specification asks for.
 ///
@@ -109,6 +111,7 @@ public enum ContextCompletion {
     /// Asks the on-device model for one continuation. Returns nothing when the model is
     /// unavailable or refuses; the writing flow is unaffected.
     public static func request(draft: String, conversation: String) async -> Suggestion? {
+        #if canImport(FoundationModels)
         guard #available(macOS 26.0, *), ScreenContext.modelAvailable else { return nil }
         let session = LanguageModelSession(instructions: """
             Continui la bozza di una persona che scrive con gli occhi. Rispondi in italiano,
@@ -126,5 +129,8 @@ public enum ContextCompletion {
             DiagnosticLog.shared.failure(.text, "completion_failed", error)
             return nil
         }
+        #else
+        return nil
+        #endif
     }
 }
