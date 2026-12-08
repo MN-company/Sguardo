@@ -215,6 +215,8 @@ struct Board: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.guidedActive {
+                    ScienceTrialOverlay(model: model, size: geo.size)
                 } else if model.machine.activity.drawsStimulus {
                     CalibrationOverlay(model: model, size: geo.size)
                 } else {

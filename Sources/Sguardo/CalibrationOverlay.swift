@@ -230,3 +230,50 @@ struct CalibrationOverlay: View {
     /// and the checks share one formula.
     private var overallFraction: Double? { model.machine.activity.overallProgress }
 }
+
+
+/// A fixed board, using exactly the same normalized rectangles as the trial.
+struct ScienceTrialOverlay: View {
+    @ObservedObject var model: Model
+    let size: CGSize
+    private var regions: [Region] {
+        model.scienceKeyCount == 9 ? CalibrationQuality.compactRegions : CalibrationQuality.spaciousRegions
+    }
+    private var instruction: String {
+        switch model.scienceStage {
+        case .introduction: return "Chiudi le impostazioni. Prova comparativa: nessun tasto invia testo."
+        case .reading: return "Leggi qui: la prova misura anche le selezioni involontarie. Resta nella fascia superiore."
+        case .release: return "Guarda qui fino al prossimo tasto."
+        case .target: return "Guarda il centro del tasto evidenziato."
+        case .finished: return "Confronto completato"
+        }
+    }
+    var body: some View {
+        ZStack {
+            VStack(spacing: 10) {
+                Text(instruction).font(.title2).multilineTextAlignment(.center)
+                if model.scienceStage == .reading || model.scienceStage == .release {
+                    Circle().fill(Color.cyan).frame(width: 14,height: 14)
+                }
+                ProgressView(value: model.calibrationProgress).frame(width: min(250,size.width*0.4))
+                Button("Annulla") { model.cancelGuidedTest() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(12)
+            .frame(width: size.width*0.94,height: size.height*0.34)
+            .position(x: size.width*0.5,y: size.height*0.18)
+            ForEach(regions.indices,id: \.self) { i in
+                let r = regions[i]
+                let active = model.scienceStage.target == i
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(active ? 0.16 : 0.04))
+                    RoundedRectangle(cornerRadius: 12).stroke(active ? Color.cyan : Color.gray,lineWidth: active ? 4 : 1)
+                    if active { Circle().fill(Color.cyan).frame(width: 14,height: 14) }
+                    else { Text(String(i+1)).font(.title2) }
+                }
+                .frame(width: size.width*r.w,height: size.height*r.h)
+                .position(x:size.width*(r.x+r.w/2),y:size.height*(r.y+r.h/2))
+                .allowsHitTesting(false)
+            }
+        }
+    }
+}

@@ -201,9 +201,9 @@ struct SettingsView: View {
                 Text("Il bianco illumina il volto come un pannello luce: più segnale per i landmark. In cambio la pupilla si restringe, quindi l'occhio ha meno dettaglio. Confronta le due prove guidate per decidere quale conviene a te.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
-                    Button("Prova guidata") { model.beginGuidedTest() }
+                    Button("Confronto Science A/B") { model.beginGuidedTest() }
                         .disabled(model.demo || model.calibrating)
-                    Text("Misura precisione, ritardo, falsi tocchi e costo per carattere. Un riepilogo numerico da confrontare dopo ogni modifica.")
+                    Text("Confronta tre decoder sullo stesso sguardo e una tastiera fissa. Nessuna scrittura esterna; report JSON con selezioni, astensioni, falsi tocchi e copertura. Chiudi le impostazioni dopo l’avvio.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {

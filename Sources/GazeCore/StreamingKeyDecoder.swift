@@ -14,6 +14,11 @@ public struct StreamingKeyDecoder: Sendable {
         }
     }
 
+    public enum EvidenceMode: Sendable { case legacy, timeWeighted }
+    private let mode: EvidenceMode
+    private var requiresNeutral = true
+    private var previousRelease = false
+    public var accumulatedScores: [Double] { posterior }
     private var layout: UInt64?
     private var count = 0
     private var posterior: [Double] = []
@@ -26,7 +31,7 @@ public struct StreamingKeyDecoder: Sendable {
     private var previousNeutral = false
     public private(set) var latched = true
     public private(set) var progress = 0.0
-    public init() {}
+    public init(mode: EvidenceMode = .legacy) { self.mode = mode }
 
     public static func normalize(_ scores: [Double], count: Int) -> [Double]? {
         guard count >= 4, count <= 34, scores.count == count,
@@ -90,13 +95,14 @@ public struct StreamingKeyDecoder: Sendable {
         previousNeutral = false; previousValid = false; progress = 0
     }
 
-    public mutating func invalidate() { self = Self() }
+    public mutating func invalidate() { self = Self(mode: mode) }
 
     public mutating func noteMissing(time: Double) {
         guard time.isFinite, last.map({ time > $0 }) ?? true else { return }
         last = time; previousValid = false; neutralElapsed = 0; previousNeutral = false
         if lastValid.map({ time - $0 > 0.15 }) ?? true {
             clearEvidence(); latched = true
+            requiresNeutral = true; previousRelease = true
         }
     }
 
@@ -112,6 +118,7 @@ public struct StreamingKeyDecoder: Sendable {
         if layout != generation || count != keyCount + 2 {
             count = keyCount + 2; layout = generation
             clearEvidence(); latched = true; last = nil; lastValid = nil
+            requiresNeutral = true; previousRelease = true
         }
         let dt = last.map { time - $0 } ?? 0
         guard let scores, let p = Self.normalize(scores, count: count) else {
@@ -119,12 +126,24 @@ public struct StreamingKeyDecoder: Sendable {
         }
         if dt > 0.15 || (lastValid.map { time - $0 > 0.15 } ?? false) {
             clearEvidence(); latched = true
+            requiresNeutral = true; previousRelease = true
         }
         last = time
         let credit = previousValid && dt <= 0.15 ? dt : 0
-        let persistence = credit > 0 ? exp(-credit / 0.12) : 0.7
-        let next = zip(posterior, p).map { pair in
-            (persistence * pair.0 + (1 - persistence) / Double(count)) * pow(max(pair.1, 1e-8), 0.75)
+        let freshRelease = previousValid && !previousRelease && released
+        let next: [Double]
+        switch mode {
+        case .legacy:
+            let persistence = credit > 0 ? exp(-credit / 0.12) : 0.7
+            next = zip(posterior, p).map { pair in
+                (persistence * pair.0 + (1 - persistence) / Double(count)) * pow(max(pair.1, 1e-8), 0.75)
+            }
+        case .timeWeighted:
+            // Exact exponential integration for constant piecewise evidence. Unlike
+            // multiplying frame likelihoods, it cannot manufacture confidence by FPS.
+            // These are smoothed geometric scores, NOT calibrated intent posteriors.
+            let weight = -expm1(-credit / 0.12)
+            next = zip(posterior, p).map { (1-weight)*$0.0 + weight*$0.1 }
         }
         guard let normalized = Self.normalize(next, count: count) else { invalidate(); return nil }
         posterior = normalized
@@ -133,11 +152,16 @@ public struct StreamingKeyDecoder: Sendable {
         if neutral && current == keyCount && accumulated == keyCount {
             neutralElapsed += previousNeutral ? credit : 0
             previousNeutral = true
-            if neutralElapsed >= 0.14 { latched = false }
+            if neutralElapsed >= 0.14 { latched = false; requiresNeutral = false }
         } else {
             neutralElapsed = 0; previousNeutral = false
         }
-        if released { latched = false }
+        if mode == .legacy {
+            if released { latched = false }
+        } else if freshRelease && !requiresNeutral {
+            latched = false
+        }
+        previousRelease = released
         let key = current.flatMap { $0 < keyCount && $0 == accumulated && !neutral ? $0 : nil }
         if latched || key == nil {
             candidate = nil; elapsed = 0; progress = 0; return nil

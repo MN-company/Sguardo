@@ -117,21 +117,16 @@ extension Model {
         case "guided":
             if let report = guidedReport {
                 return [
-                    tile(0, report.pursuitResult.followed
-                         ? String(format: "Errore %.1f%%", report.staticResult.meanError * 100)
-                         : "Segnale instabile", report.verdict, enabled: false),
-                    tile(1, String(format: "Ritardo %.0f ms", report.pursuitResult.lagMilliseconds),
-                         "Misurato inseguendo il punto", enabled: false),
-                    tile(2, "Salva riepilogo", "CSV numerico, nessun testo"),
+                    tile(0, report.sufficientCoverage ? "Confronto completato" : "Copertura insufficiente",
+                         String(format: "Copertura %.0f%%", report.validTimeFraction*100), enabled: false),
+                    tile(1, "Dwell / precedente / Science",
+                         "\(report.baseline.correctTrials) / \(report.previous.correctTrials) / \(report.science.correctTrials) su \(report.targetTrials)", enabled: false),
+                    tile(2, "Salva confronto", "JSON numerico, nessuna immagine"),
                     tile(3, "Fine")
                 ]
             }
-            return [
-                tile(0, guidedActive ? "In corso" : "Pronto", calibrationMessage, enabled: false),
-                tile(1, "—", enabled: false),
-                tile(2, "—", enabled: false),
-                tile(3, "Annulla", "Interrompi la prova")
-            ]
+            return [tile(0, "Pronto", enabled: false), tile(1, "—", enabled: false),
+                    tile(2, "—", enabled: false), tile(3, "Annulla")]
         case "motion":
             let result = motionResult
             return [

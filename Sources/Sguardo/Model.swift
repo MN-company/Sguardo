@@ -26,6 +26,9 @@ struct Tile: Identifiable {
         didSet { if oldValue != compareDecoders { resetShadowDecoder() } }
     }
     private var streamingDecoder = StreamingKeyDecoder()
+    private var scienceDecoder = StreamingKeyDecoder(mode: .timeWeighted)
+    private var scienceAnchor: Point?
+    private var scienceCandidates = 0
     private var shadowSignature: [String] = []
     private var shadowGeneration: UInt64 = 0
     private var shadowAnchor: Point?
@@ -351,20 +354,14 @@ struct Tile: Identifiable {
     // Guided test state; see GuidedFlow.swift.
     /// True when the drift check is due and should be offered on the System page.
     @Published var driftAnchorDue = false
-    @Published var guidedReport: GuidedTest.Report?
+    @Published var guidedReport: ScienceTrial.Report?
     @Published var guidedTarget = Point(0.5, 0.5)
-    var guidedPhaseIndex = 0
-    var guidedPhaseStart: Double?
-    var guidedStaticSamples: [GuidedTest.StaticSample] = []
-    var guidedPursuitSamples: [GuidedTest.PursuitSample] = []
-    var guidedFalseActivations = 0
-    var guidedReadingStart: Double?
-    var guidedWritingStart: Double?
-    var guidedWritingCharsAtStart = 0
-    var guidedActions = 0
+    @Published var scienceStage: ScienceTrial.Stage = .introduction
+    @Published var scienceKeyCount = 4
+    var scienceTrial: ScienceTrial?
+    var scienceClock: Task<Void, Never>?
     /// Periodic drift anchoring: decides when to offer the two-point check.
     var driftSchedule = DriftSchedule()
-    var guidedLastCountedActivation: String?
     /// Private storage and bookkeeping for the contextual completion.
     var contextReadingStorage: String?
     var contextSourcePID: Int32?
@@ -674,6 +671,7 @@ struct Tile: Identifiable {
         guard active != foreground else { return }
         DiagnosticLog.shared.info(.session, "foreground", ["active": active, "paused": isPaused])
         foreground = active
+        if !active && guidedActive { cancelGuidedTest() }
         resetShadowDecoder()
         // The machine keeps its own copy for `allowsSelection` and `consumesFrames`. It was never
         // updated, so those two always believed the app was frontmost: wiring selection to the
@@ -690,6 +688,7 @@ struct Tile: Identifiable {
     }
 
     func togglePauseShortcut() {
+        if guidedActive { cancelGuidedTest(); return }
         // During calibration there is no keyboard to pause: the shortcut aborts the
         // calibration instead. Without this an unstable camera traps the user in a loop
         // that only a mouse could escape.
@@ -1179,7 +1178,8 @@ struct Tile: Identifiable {
         if let frameStart, now - frameStart >= 0.25 { result = .late }
         guard let o, o.quality >= 0.55, (0..<0.25).contains(now - o.time),
               !o.features.isEmpty, o.features.allSatisfy(\.isFinite) else {
-            if compareDecoders && isReady && !calibrating { shadowMissing += 1; streamingDecoder.noteMissing(time: frameStart ?? now); fusedDecoder.noteMissing(time: frameStart ?? now) }
+            if guidedActive { collectScience(nil, time: frameStart ?? now); return }
+            if compareDecoders && isReady && !calibrating { shadowMissing += 1; streamingDecoder.noteMissing(time: frameStart ?? now); fusedDecoder.noteMissing(time: frameStart ?? now); scienceDecoder.noteMissing(time: frameStart ?? now) }
             handleTrackingGap(now: now)
             return
         }
@@ -1190,8 +1190,15 @@ struct Tile: Identifiable {
         // `collectMotion` was never reached: the check started and then produced nothing.
         // A5/A2 of the audit, reproduced in the Model.
         if guidedActive {
+            guard isReady, baseline.count == FeatureLayout.count, o.features.count == FeatureLayout.count,
+                  FeatureLayout.poseIsMeasured(in: o.features, poseAvailable: o.poseAvailable) == calibration.poseMeasured,
+                  FeatureLayout.poseIndices.allSatisfy({ abs(baseline[$0]-o.features[$0]) < 0.14 }),
+                  let raw = calibration.predict(o.features) else {
+                result = .rejectedPose; collectScience(nil, time: o.time); return
+            }
             result = .accepted
-            if let raw = calibration.predict(o.features) { collectGuided(raw, time: o.time) }
+            let mapped = CalibrationMapping.correct(online.correct(raw), gain: pursuitGainFactor, field: residualField)
+            collectScience(driftTransform.apply(mapped), time: o.time)
             return
         }
         if motionActive {
@@ -1494,7 +1501,8 @@ struct Tile: Identifiable {
         progress = dwell.progress
     }
     private func resetShadowDecoder() {
-        streamingDecoder.invalidate(); fusedDecoder.invalidate(); pairedFilter.reset()
+        streamingDecoder.invalidate(); scienceDecoder.invalidate(); fusedDecoder.invalidate(); pairedFilter.reset()
+        scienceAnchor = nil
         shadowSignature = []
         shadowAnchor = nil; shadowPreviousPoint = nil
     }
@@ -1511,7 +1519,7 @@ struct Tile: Identifiable {
         let signature = [page] + currentTiles.map { $0.id + "|" + $0.title + "|" + String($0.isEnabled) }
         if signature != shadowSignature {
             shadowGeneration &+= 1
-            if !shadowSignature.isEmpty { shadowAnchor = shadowPreviousPoint }
+            if !shadowSignature.isEmpty { shadowAnchor = shadowPreviousPoint; scienceAnchor = shadowPreviousPoint }
             shadowSignature = signature
         }
         let released = shadowAnchor.map { raw.distance($0) >= max(0.055, filter.residualSpread * 3) } ?? false
@@ -1527,6 +1535,12 @@ struct Tile: Identifiable {
                                              anchorValid: isReady, released: released && scores != nil,
                                              neutral: neutral, dwell: max(0.58, duration))
         if chosen != nil { shadowCandidates += 1; shadowAnchor = raw }
+        let scienceReleased = scienceAnchor.map { raw.distance($0) >= max(0.055, filter.residualSpread * 3) } ?? false
+        if scienceDecoder.update(time: time, layout: shadowGeneration, keyCount: masses.count,
+                                 scores: scores, anchorValid: isReady, released: scienceReleased && scores != nil,
+                                 neutral: neutral, dwell: max(0.58, duration)) != nil {
+            scienceCandidates += 1; scienceAnchor = raw
+        }
         observeFused(time: time, primary: scores, primaryNeutral: neutral, alternate: alternate,
                      duration: duration, tiles: currentTiles)
         if scores != nil { shadowPreviousPoint = raw }
@@ -1534,11 +1548,11 @@ struct Tile: Identifiable {
         if let last = shadowLastReport, time - last >= 10 {
             DiagnosticLog.shared.info(.decision, "shadow_decoder_summary", [
                 "eligible_frames": shadowFrames, "missing_frames": shadowMissing,
-                "shadow_candidates": shadowCandidates, "baseline_activations": shadowBaseline,
+                "shadow_candidates": shadowCandidates, "science_candidates": scienceCandidates, "baseline_activations": shadowBaseline,
                 "independent_experts": pairedProfile == nil ? 1 : 2, "fusion_available": pairedProfile != nil,
                 "paired_frames": pairedFrames, "fused_frames": fusedFrames, "fusion_candidates": fusedCandidates
             ])
-            shadowFrames = 0; shadowMissing = 0; shadowCandidates = 0; shadowBaseline = 0
+            shadowFrames = 0; shadowMissing = 0; shadowCandidates = 0; scienceCandidates = 0; shadowBaseline = 0
             pairedFrames = 0; fusedFrames = 0; fusedCandidates = 0
             shadowLastReport = time
         }
