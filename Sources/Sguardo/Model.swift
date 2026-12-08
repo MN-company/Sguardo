@@ -504,6 +504,8 @@ struct Tile: Identifiable {
                     pendingLoadNotice = "La calibrazione salvata (versione \(version)) non è compatibile con questa build. Ricalibro."
                 case .failure(.corrupt):
                     pendingLoadNotice = "La calibrazione salvata è danneggiata. Ricalibro."
+                case .failure(.unreadable):
+                    pendingLoadNotice = "Impossibile leggere la calibrazione salvata. Controlla i permessi."
                 case .failure(.missing):
                     pendingLoadNotice = nil
                 case .success:
@@ -574,8 +576,45 @@ struct Tile: Identifiable {
         }
     }
 
-    func handleWindowGeometryChange() {
+    private struct BoardGeometry: Equatable {
+        let content: CGRect
+        let screen: CGRect?
+        let scale: CGFloat
+    }
+    private var boardGeometry: BoardGeometry?
+
+    func handleWindowGeometryChange(window: NSWindow? = nil) {
+        if let window {
+            let current = BoardGeometry(content: window.contentRect(forFrameRect: window.frame),
+                                        screen: window.screen?.frame, scale: window.backingScaleFactor)
+            let previous = boardGeometry
+            boardGeometry = current
+            guard let previous, previous != current else { return }
+        }
         guard started, !demo else { return }
+        if driftAnchor != nil {
+            // Moving a window during a quick check invalidates those anchors, not the
+            // entire fitted profile. Never switch silently to a full calibration.
+            driftTimeout?.cancel(); driftTimeout = nil
+            driftAnchor = nil; driftAttempts = 0; recheckingSavedCalibration = false
+            endCalibrationActivity(savedMappingAvailable: true)
+            resetTracking()
+            page = "calibration"
+            status = "Finestra spostata durante la verifica. Ripeti Verifica rapida."
+            return
+        }
+        if !calibrating {
+            guard isReady else { return }
+            if guidedActive { cancelGuidedTest() }
+            if motionActive { cancelMotionCheck() }
+            setMappingState(.unverified)
+            advanceFrameFence()
+            resetTracking()
+            page = "calibration"
+            status = "Geometria della finestra cambiata. Verifica rapida prima di scrivere."
+            DiagnosticLog.shared.info(.calibration, "geometry_invalidated", [:])
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         // The machine decides whether a restart is legal, so the rule lives in one place and is
         // covered by its own checks instead of by a guard copied into this function.

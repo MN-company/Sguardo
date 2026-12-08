@@ -20,7 +20,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 .onAppear {
                     DiagnosticLog.shared.start()
-                    model.start()
                     // The main board is the first window that can become main; a Settings
                     // window must never be promoted to floating or zoomed by mistake.
                     if let board = NSApp.windows.first(where: { $0.canBecomeMain }) {
@@ -31,7 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         } else {
                             board.zoom(nil)
                         }
+                        model.handleWindowGeometryChange(window: board)
                     }
+                    model.start()
                     // Escape is the guaranteed way out of calibration for someone who
                     // cannot use a mouse. It is handled here, not in a menu, because a
                     // disabled menu item is unreachable with the gaze.
@@ -234,15 +235,17 @@ struct Board: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
             guard let window = note.object as? NSWindow,
                   window.identifier?.rawValue == SguardoApp.boardWindowID else { return }
-            model.handleWindowGeometryChange()
+            model.handleWindowGeometryChange(window: window)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMoveNotification)) { note in
             guard let window = note.object as? NSWindow,
                   window.identifier?.rawValue == SguardoApp.boardWindowID else { return }
-            model.handleWindowGeometryChange()
+            model.handleWindowGeometryChange(window: window)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
-            model.handleWindowGeometryChange()
+            if let board = NSApp.windows.first(where: { $0.identifier?.rawValue == SguardoApp.boardWindowID }) {
+                model.handleWindowGeometryChange(window: board)
+            }
         }
     }
 

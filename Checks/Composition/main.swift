@@ -676,8 +676,8 @@ private func checkSimulatedGaze(_ model: Model) {
         model.handleWindowGeometryChange()
         precondition(model.machine.activity == activityBefore,
                      "dragging the window from idle does not start a calibration (\(model.machine.activity))")
-        precondition(model.machine.mapping == .ready,
-                     "and it does not discard the mapping")
+        precondition(model.machine.mapping == .unverified && !model.isReady && model.page == "calibration",
+                     "meaningful geometry change invalidates selection without starting calibration")
     }
 
     // The moving phase must appear, and it must have a calibration to measure against.

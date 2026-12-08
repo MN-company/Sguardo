@@ -189,6 +189,10 @@ extension Model {
             status = "La verifica rapida richiede la webcam."
             return
         }
+        guard !calibrating, mapping != .unavailable, layout != .unavailable else {
+            status = "Prima serve una calibrazione completa utilizzabile."
+            return
+        }
         // Ask the machine *first*, and only then write any state.
         //
         // The order was the bug: `driftAnchor = 0` and `recheckingSavedCalibration` were set
@@ -835,14 +839,18 @@ extension Model {
         isDwellLocked = dwell.locked
         filter.reset()
         recent = []
+        var persistenceFailed = false
         if let profile = activeCalibrationProfile {
-            CalibrationStore.save(SavedCalibration(calibration: calibration, baseline: baseline,
+            let saved = CalibrationStore.save(SavedCalibration(calibration: calibration, baseline: baseline,
                                                    layout: layout, precision: precision,
                                                    residualField: residualField, pursuitGainFactor: pursuitGainFactor, trainingRMSE: trainingRMSE), for: profile)
-            stats.log("calibration_saved", ["layout": String(describing: layout), "val_rmse": round(calibration.error * 10000) / 10000])
+            persistenceFailed = !saved
+            if saved {
+                stats.log("calibration_saved", ["layout": String(describing: layout), "val_rmse": round(calibration.error * 10000) / 10000])
+            }
         }
         let layoutName = preferences.permitsCompactLayout(quality: layout) ? "Layout compatto" : "Quattro regioni"
-        status = "\(layoutName) · \(precision)"
+        status = "\(layoutName) · \(precision)" + (persistenceFailed ? " · Profilo non salvato; valido solo per questa sessione." : "")
     }
 
     /// Builds the second mapping stage and decides whether it survives.

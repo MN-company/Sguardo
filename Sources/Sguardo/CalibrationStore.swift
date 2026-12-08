@@ -86,6 +86,7 @@ struct SavedCalibration: Codable {
         case oldVersion(Int)
         /// Decoded but fails a sanity check.
         case corrupt
+        case unreadable
     }
 
     /// Same validation as `load`, but the reason is returned instead of swallowed, so the
@@ -110,6 +111,8 @@ struct SavedCalibration: Codable {
                 return .success(saved)
             case .failure(.oldVersion(let version)):
                 sawOldVersion = version
+            case .failure(.unreadable):
+                return .failure(.unreadable)
             case .failure(.corrupt), .failure(.missing):
                 continue
             }
@@ -125,7 +128,16 @@ struct SavedCalibration: Codable {
     private static func loadOne(filename: String) -> Result<SavedCalibration, LoadFailure> {
         guard let directory else { return .failure(.missing) }
         let url = directory.appendingPathComponent(filename)
-        guard let data = try? Data(contentsOf: url) else { return .failure(.missing) }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            let error = error as NSError
+            if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                return .failure(.missing)
+            }
+            return .failure(.unreadable)
+        }
         guard let saved = try? JSONDecoder().decode(SavedCalibration.self, from: data) else {
             return .failure(.corrupt)
         }
@@ -183,11 +195,20 @@ struct SavedCalibration: Codable {
         return nil
     }
 
-    static func save(_ saved: SavedCalibration, for profile: Profile) {
-        guard let url = storeURL(for: profile) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(saved) {
-            try? data.write(to: url, options: .atomic)
+    @discardableResult
+    static func save(_ saved: SavedCalibration, for profile: Profile) -> Bool {
+        guard let url = storeURL(for: profile) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let data = try JSONEncoder().encode(saved)
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        } catch {
+            DiagnosticLog.shared.failure(.calibration, "profile_save_failed", error)
+            return false
         }
     }
 
