@@ -188,6 +188,9 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             reportedFrames = false
             session.startRunning()
             if !session.isRunning { scheduleRecovery() }
+            // Order measured to matter: the device format pinned before startRunning is
+            // re-negotiated back to the preset's 1080p choice; pinned now, it holds.
+            pinPreferredFormat(device)
         } catch {
             DiagnosticLog.shared.failure(.camera, "session_start_failed", error,
                                          ["device": device.localizedName, "attempts": attempts])
@@ -218,6 +221,38 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         session.addInput(input)
         guard session.canAddOutput(output) else { throw CameraSetupError.configuration }
         session.addOutput(output)
+    }
+
+    /// Pins the 1280x720 sensor format once the session is already running.
+    ///
+    /// The preset alone does not decide the device format: on this FaceTime HD the
+    /// `.hd1280x720` preset selects the 1920x1080 sensor format and delivers 1080p buffers
+    /// (measured, probe + the `stream_started` log of every session: width 1920). Vision then
+    /// pays the 1080p cost the attach comment rules out. Measured pinning times: before the
+    /// input or before `startRunning`, the setting sticks until the session commits and the
+    /// negotiation returns 1080p; pinning *after* `startRunning` holds 1280x720 at the same
+    /// 30 fps. The first frame logs the dimensions that actually arrive, so a device or macOS
+    /// update that changes the negotiation says so instead of drifting silently.
+    func pinPreferredFormat(_ device: AVCaptureDevice) {
+        guard !usesExperimentalIris else { return }
+        guard let hd = device.formats.first(where: {
+            let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
+            return d.width == 1280 && d.height == 720
+        }) else {
+            DiagnosticLog.shared.warning(.camera, "format_pin_missing", ["resolution": "preset fallback"])
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = hd
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+            device.unlockForConfiguration()
+        } catch {
+            // Keep the preset's choice rather than failing the camera: the delivered
+            // dimensions are logged on the first frame either way.
+            DiagnosticLog.shared.warning(.camera, "format_pin_failed", ["error": error.localizedDescription])
+        }
     }
 
     private enum CameraSetupError: Error { case configuration }
