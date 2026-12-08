@@ -78,6 +78,11 @@ extension Model {
                                 Int(elapsed / MotionCheck.saccadeHop))
                 self.target = MotionCheck.saccadePoints[index]
                 self.calibrationProgress = min(1, elapsed / MotionCheck.saccadeDuration)
+                // Keep the stage's own progress current so the overall bar moves during the
+                // phase. Without this the machine still said `moving(progress: 0)` and the bar
+                // sat still for ten seconds — the same "is it working?" doubt the rest of this
+                // overlay exists to remove.
+                self.enterCalibrationStage(.moving(progress: self.calibrationProgress))
             }
         }
     }
