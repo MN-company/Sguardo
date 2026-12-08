@@ -2,7 +2,9 @@ import Foundation
 import AppKit
 import ScreenCaptureKit
 import Vision
+#if canImport(FoundationModels)
 import FoundationModels
+#endif
 
 /// Reads what is on screen and proposes a reply the user can confirm with the gaze.
 ///
@@ -137,8 +139,12 @@ public enum ScreenContext {
     // MARK: - Proposal
 
     public static var modelAvailable: Bool {
+        #if canImport(FoundationModels)
         guard #available(macOS 26.0, *) else { return false }
         return SystemLanguageModel.default.availability == .available
+        #else
+        return false
+        #endif
     }
 
     /// Asks the on-device model for one short reply, strictly grounded in what was read.
@@ -148,6 +154,7 @@ public enum ScreenContext {
     /// conversation. A refusal is a valid answer and much better than a hallucinated one.
     public static func proposeReply(for reading: Reading) async -> String? {
         guard !reading.isEmpty else { return nil }
+        #if canImport(FoundationModels)
         if #available(macOS 26.0, *), modelAvailable {
             let session = LanguageModelSession(instructions: """
                 Sei un assistente che scrive al posto di una persona che usa solo gli occhi.
@@ -171,6 +178,7 @@ public enum ScreenContext {
                 return nil
             }
         }
+        #endif
         return fallbackReply(for: reading.text)
     }
 
