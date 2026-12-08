@@ -143,7 +143,12 @@ struct Board: View {
         HStack(spacing: 10) {
             Text("SGUARDO").font(.headline).tracking(4)
             Spacer()
-            if !model.demo && !model.isPaused {
+            // The badges that used to live here — "SNAP 82%", "Tasto 3", "0.72 s" — changed on
+            // every frame. They were a constant reason to look at the top right corner, which
+            // is the corner the user asked to stop needing, and they told nothing actionable:
+            // the snapped key is already visible as the highlighted tile, the dwell is visible
+            // as its progress bar, and the snap strength is a setting. Kept behind diagnostics.
+            if model.showDiagnostics {
                 snappingBadges
             }
             Text(model.demo ? "DEMO" : (model.isPaused ? "IN PAUSA" : "SOLO LOCALE"))
@@ -410,11 +415,15 @@ struct Board: View {
     @ViewBuilder
     private func pointerView(at p: Point, in size: CGSize) -> some View {
         let snapped = model.snappedRegion != nil
+        // The ring is the uncertainty halo: it grows with sigma, which is honest but tiring.
+        // Measured against the fatigue complaint, a large bright circle that never stops moving
+        // is the loudest object on the screen, and it is telling the user something they cannot
+        // act on in the moment. It is now dim while travelling and replaced entirely by the
+        // tile highlight while snapped — the state the two cues encode is the same, and the
+        // quieter one is enough.
         let diameter = min(300, size.width * model.sigma * 2)
-        // Ring thickness carries the state (1 pt travelling, 2.5 pt snapped) so the only
-        // cue is not a low-contrast colour change.
         Circle()
-            .stroke(Color.cyan.opacity(0.75), lineWidth: snapped ? 2.5 : 1)
+            .stroke(Color.cyan.opacity(snapped ? 0.0 : 0.30), lineWidth: snapped ? 2.5 : 1)
             .frame(width: diameter, height: diameter)
             .overlay(
                 Circle()

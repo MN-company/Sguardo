@@ -259,6 +259,12 @@ struct Tile: Identifiable {
     /// How many consecutive drift checks have been attempted in this session. A failed check
     /// retries once before the app asks for a full calibration.
     var driftAttempts = 0
+    /// Frames that arrived while a drift anchor was being collected. Distinguishes "the camera
+    /// saw nothing" from "the eye was not settled enough": with no face this stays at zero and
+    /// the failure is a camera or posture problem, not a measurement one.
+    var driftFramesSeen = 0
+    /// Frames rejected during a drift anchor, by reason, so a failed check can say why.
+    var driftRejections: [String: Int] = [:]
     var driftAnchor: Int?
     var driftSamples: [Point] = []
     /// Samples for each drift anchor in turn; three anchors are needed for the witness check.
@@ -671,6 +677,7 @@ struct Tile: Identifiable {
     }
 
     private func handleTrackingGap(now: Double) {
+        if driftAnchor != nil { driftRejections["no_frame", default: 0] += 1 }
         if now - lastSample > 0.3 {
             DiagnosticLog.shared.detail(.tracking, "tracking_gap",
                                          ["gap_s": ((now - lastSample) * 100).rounded() / 100,
@@ -863,6 +870,7 @@ struct Tile: Identifiable {
         // the field is sampled, which is not what a head movement does.
         let mapped = residualField.map { $0.correct(raw) } ?? raw
         if let anchor = driftAnchor {
+            driftFramesSeen += 1
             // The anchor measures where the mapping — including the field — puts the gaze.
             // Measuring the raw prediction here and correcting the field-corrected one would
             // attribute the field's own offset to drift and remove the field's benefit.

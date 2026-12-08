@@ -62,6 +62,8 @@ extension Model {
         driftAnchors.removeAll()
         calibrating = true
         driftAttempts += 1
+        driftFramesSeen = 0
+        driftRejections.removeAll()
         showDriftTarget(0)
         armDriftTimeout()
     }
@@ -120,6 +122,29 @@ extension Model {
         let checkingSavedCalibration = recheckingSavedCalibration
         recheckingSavedCalibration = false
         firstAnchorSamples.removeAll()
+        // Say *why* a verification failed. The app used to spend eighty seconds on a full
+        // calibration after a silent failure, with no record of what the three fixations
+        // actually measured: not enough samples, too much spread, or a transform that did not
+        // agree. Without this line none of those can be told apart after the fact.
+        let collected = driftAnchors.map(\.count)
+        let partial = driftSamples.count
+        let framesSeen = driftFramesSeen
+        let rejections = driftRejections
+        let perAnchorResidual: [Double] = driftAnchors.compactMap { samples in
+            guard let centre = DriftCheck.robustCentre(samples) else { return nil }
+            return centre.distance(Point(0.5, 0.5))
+        }
+        DiagnosticLog.shared.info(.calibration, "drift_check_finished", [
+            "ok": correction != nil,
+            "attempt": driftAttempts,
+            "samples_per_anchor": collected,
+            "partial_anchor_samples": partial,
+            "frames_seen": framesSeen,
+            "rejections": rejections,
+            "offsets_from_centre": perAnchorResidual,
+            "transform": correction?.summary ?? "nessuna",
+            "checking_saved": checkingSavedCalibration
+        ])
         resetTracking()
         calibrating = false
         if let correction {
