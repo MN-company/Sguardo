@@ -176,7 +176,7 @@ def train_mlp(x,y,geometric):
     return predict
 
 
-def evaluate(rows,common,mlp=False):
+def evaluate(rows,common,mlp=False,direct=False):
     g=groups(rows); train=[a for a in g if a[0]["phase"]=="calibration"]; val=[a for a in g if a[0]["phase"]=="validation"]
     if len(train)<9 or len(val)<5: raise ValueError("Insufficient training/validation targets")
     feature=next((r["features"] for r in rows.values() if r.get("features") is not None),None)
@@ -199,6 +199,9 @@ def evaluate(rows,common,mlp=False):
         sigma=min(.14,max(.025,cv/math.sqrt(2)*.65+float(jitter)))
         result.append({"n":n,"model":"ridge","lambda":lam,"training_group_cv_rmse":cv,"sigma":sigma,
                        "all_frames":metrics(model,val,dim,sigma),"paired_valid_frames":metrics(model,val,dim,sigma,common)})
+        if direct:
+            from direct_key_eval import compare_direct
+            result[-1]["direct_classifier"] = compare_direct(x,y,geometric,basis,region,val,dim,common)
         if mlp and n>=25:
             m=train_mlp(x,y,geometric)
             # Keep ridge-derived sigma fixed for the exploratory comparison; no promotion decision.
@@ -211,7 +214,7 @@ def evaluate(rows,common,mlp=False):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("inputs",nargs="+",help="name=path.jsonl")
-    p.add_argument("--out",required=True,type=Path);p.add_argument("--mlp",action="store_true");a=p.parse_args()
+    p.add_argument("--out",required=True,type=Path);p.add_argument("--mlp",action="store_true");p.add_argument("--direct",action="store_true");a=p.parse_args()
     datasets={}
     for entry in a.inputs:
         name,path=entry.split("=",1)
@@ -221,7 +224,7 @@ def main():
     for data in datasets.values(): verify_pairing(ref,data)
     common=set.intersection(*(set(k for k,r in d.items() if r.get("features") is not None) for d in datasets.values()))
     report={"schema":1,"note":"Held-out targets within one recording; compare again on an independent session before promotion. Frame decisions are not dwell activations.",
-            "paired_valid_frames":len(common),"trackers":{name:evaluate(d,common,a.mlp) for name,d in datasets.items()}}
+            "paired_valid_frames":len(common),"trackers":{name:evaluate(d,common,a.mlp,a.direct) for name,d in datasets.items()}}
     fd=os.open(a.out,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
     with os.fdopen(fd,"w",encoding="utf-8") as f: json.dump(report,f,indent=2,allow_nan=False)
     print(f"Compared {len(datasets)} tracker(s); {len(ref)} annotated frames; {len(common)} common valid frames. {a.out}")
