@@ -406,36 +406,28 @@ extension Model {
         // eye penalty made it worse (6.1x at 0.2 against 3.3x at 0.01). The fit is not
         // over-regularised or under-regularised — it is being asked to explain points that were
         // not fixations. The honest response is to drop them and calibrate again.
-        // The probe must match the model's own width. A model fitted with constant columns
-        // removed has fewer coefficients than the feature contract, and measuring amplification
-        // on the full vector then reads columns the model does not use — a guaranteed false
-        // positive that would refuse every calibration from a camera that reports no pose.
-        let width = calibration.wx.count
-        let probe = (0..<width).map { index in
-            rows.map { $0.0[index] }.reduce(0, +) / Double(rows.count)
-        }
-        let amplification = CalibrationStability.amplification(of: calibration, around: probe)
+        let amplification = CalibrationStability.sigmaAmplification(of: calibration, over: rows)
         DiagnosticLog.shared.info(.calibration, "fit_conditioning", [
-            "amplification": (amplification * 100).rounded() / 100,
-            "limit": CalibrationStability.maximumAmplification,
+            "sigma_amplification": (amplification * 1000).rounded() / 1000,
+            "limit": CalibrationStability.maximumSigmaAmplification,
             "lambda": calibration.diagnostics?.lambda ?? -1,
             "dof": (calibration.diagnostics?.effectiveDegreesOfFreedom ?? -1),
             "inlier_fraction": calibration.diagnostics?.inlierFraction ?? -1
         ])
-        if amplification > CalibrationStability.maximumAmplification {
+        if amplification > CalibrationStability.maximumSigmaAmplification {
             // Say what is wrong, what it means, and what fixes it — and name the points that
             // caused it, because "keep still" is advice you cannot act on without knowing which
             // moments went wrong.
             let spreads = (0..<rows.count).map { calibrationPredictSpread(index: $0) }
             let unstable = spreads.enumerated().filter { $0.element > 0.030 }.count
             status = String(
-                format: "Calibrazione instabile (%.0fx, limite %.0fx): %d punti su %d sono stati raccolti mentre ti muovevi.",
-                amplification, CalibrationStability.maximumAmplification, unstable, rows.count)
+                format: "Calibrazione instabile (%.2f, limite %.2f): %d punti su %d raccolti mentre ti muovevi.",
+                amplification, CalibrationStability.maximumSigmaAmplification, unstable, rows.count)
             calibrationMessage = unstable > 0
                 ? "Non muoverti mentre il punto è fermo: è quello il problema, non la precisione."
                 : "Riprova: tieni la testa ferma e guarda il centro di ogni punto."
             DiagnosticLog.shared.warning(.calibration, "fit_degenerate", [
-                "amplification": (amplification * 100).rounded() / 100,
+                "sigma_amplification": (amplification * 1000).rounded() / 1000,
                 "unstable_points": unstable,
                 "points": rows.count,
                 "lambda": calibration.diagnostics?.lambda ?? -1,

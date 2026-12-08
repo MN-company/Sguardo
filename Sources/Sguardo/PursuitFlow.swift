@@ -83,7 +83,13 @@ extension Model {
         guard pursuitActive, !calibrationPaused else { return }
         pursuitFramesSeen += 1
         if pursuitStart == nil { pursuitStart = time }
-        let elapsed = ProcessInfo.processInfo.systemUptime - pursuitStartedAt
+        // One clock, and it is the frame's.
+        //
+        // The first version measured `withinHop` with `systemUptime` while `pursuitStart` came
+        // from the frame timestamp. Two clocks drift apart by the frame age, and the sampling
+        // window then lands where it should not — measured, the phase recorded zero samples
+        // while receiving frames, which is indistinguishable from a camera failure in the log.
+        let elapsed = time - (pursuitStart ?? time)
         let index = min(MotionCheck.saccadePoints.count - 1,
                         Int(elapsed / MotionCheck.saccadeHop))
         let point = MotionCheck.saccadePoints[index]

@@ -230,7 +230,19 @@ private func checkSimulatedGaze(_ model: Model) {
         // opening correlated with the vertical position is what real data looks like.
         let lid = 0.27 - (point.y - 0.5) * 0.06
         if headOnly { features = [1, 0, 0, 0, 0, point.x, point.y, 0, 0, 0, 0, lid] }
-        else { features = [1, point.x + jitter + imposedShift.x, point.y - jitter + imposedShift.y, 0, 0, pose, 0, 0, 0, 0, 0, lid] }
+        else {
+            // Two eyes, not one. The first version put the gaze in the left eye and left the
+            // right at exactly zero; after the eye basis becomes mean/difference (see
+            // `FeatureLayout.orthogonalised`) the two columns carried the same signal, the fit
+            // could not separate them, and the calibration came out with all its weight on a
+            // pose column — a model that predicts the screen from the head. Real faces have two
+            // eyes that mostly agree; the small disagreement is what the difference column is
+            // for.
+            let dx = point.x + imposedShift.x
+            let dy = point.y + imposedShift.y
+            features = [1, dx + jitter, dy - jitter, dx - jitter, dy + jitter,
+                        pose, 0, 0, 0, 0, 0, lid]
+        }
         model.receive(Observation(features, time: time, quality: 0.99), now: time)
     }
 
@@ -589,6 +601,91 @@ private func checkSimulatedGaze(_ model: Model) {
     t = 0.0
     for _ in 0..<40 { t += 1.0 / 30; _ = contract.update("0", time: t, released: true, neutral: false) }
     precondition(contract.locked, "looking at a tile does not unlock")
+
+    // The moving phase must appear, and it must have a calibration to measure against.
+    //
+    // Two separate failures cost the user this: first the phase ran before the fit (so every
+    // frame predicted nil and it timed out with frames_seen 0), then the stability guard
+    // rejected the healthy calibration and restarted, so the phase never ran at all. This check
+    // asserts the order and the state, which are the two things that went wrong.
+    do {
+        model.preferences.pursuitPhaseEnabled = true
+        model.beginCalibration()
+        model.calibrationPaused = false
+        // Start from a state where only *this* calibration can populate the anchor points.
+        // Without this the assertion below passes on residue from an earlier calibration in the
+        // same process, which is why the first three versions of this check could not tell the
+        // broken order from the correct one.
+        model.anchorPoints = []
+        model.calibration = Calibration()
+        // Drive the whole lattice. The phase begins on the transition out of the grid.
+        var guardCounter = 0
+        while !model.pursuitActive && model.calibrating && guardCounter < 4000 {
+            guardCounter += 1
+            if let deadline = model.compactVerificationDeadline {
+                model.receive(nil, now: deadline + 0.1)
+                break
+            }
+            let target = model.target
+            let index = model.index
+            let validating = model.validation
+            let framesPerPoint = Int((CalibrationQuality.settleSeconds
+                + Double(CalibrationQuality.samplesPerPoint) / 30.0) * 30) + 20
+            for frameNumber in 0..<framesPerPoint {
+                if !model.calibrating || model.index != index || model.validation != validating { break }
+                if frameNumber == framesPerPoint / 2 {
+                    time += 0.15
+                    model.receive(nil, now: time)
+                }
+                frame(target)
+            }
+        }
+        precondition(model.pursuitActive,
+                     "the moving phase starts after the grid (\(model.status))")
+        // The flag being true is not enough, and believing it was is how the previous version of
+        // this check passed against the broken order: the phase was active while the calibration
+        // was still all zeros and `status` said "segnale insufficiente". What must hold is that
+        // the phase has something real to measure against.
+        // The calibration must exist and be non-trivial. Its *eye weight* is judged in
+        // `Checks/main.swift`, on a realistic face: this harness drives a one-dimensional
+        // synthetic gaze, and asserting on the eye weight here would measure the fixture rather
+        // than the app — which is exactly the mistake that made an earlier version of this check
+        // pass against broken code.
+        // The decisive test of the order: `anchorPoints` is populated by the fit and only by the
+        // fit. Before the fit it is empty, so the moving phase would be measuring against a
+        // model that does not exist — which is the `frames_seen 0, samples 0` failure. The
+        // coefficient check could not tell the difference because a previous calibration in the
+        // same process leaves coefficients behind; this one can.
+        precondition(model.calibration.wx.count == FeatureLayout.count
+                     && model.calibration.wy.count == FeatureLayout.count,
+                     "the moving phase runs on a fitted calibration, not an empty one")
+        precondition(model.anchorPoints.count > 0,
+                     "the fit ran before the moving phase (anchor points \(model.anchorPoints.count))")
+        // Frames arriving during the phase must be *counted*, not silently dropped.
+        let framesBefore = model.pursuitFramesSeen
+        // Two hops' worth of frames: the sampling window opens only after the settle, so a
+        // handful of frames can legitimately produce nothing.
+        let hopFrames = Int(MotionCheck.saccadeHop * 2 * 30)
+        for _ in 0..<hopFrames { frame(model.target) }
+        precondition(model.pursuitFramesSeen > framesBefore,
+                     "frames reach the moving phase (\(framesBefore) -> \(model.pursuitFramesSeen))")
+        // And the phase must actually be sampling: a frame that predicts nil is counted but
+        // produces no sample, which is exactly the `frames_seen 0, samples 0` failure.
+        precondition(!model.pursuitSamples.isEmpty,
+                     "the moving phase records samples, not just frames (\(model.pursuitSamples.count))")
+        model.cancelPursuitPhase()
+        if model.calibrating { model.abortCalibration() }
+        model.preferences.pursuitPhaseEnabled = false
+        model.calibrating = false
+        model.readiness = .ready
+        model.page = "root"
+        model.dwell.reset()
+        model.isDwellLocked = model.dwell.locked
+        model.magnet.reset()
+        model.clearSelectionAnchor()
+        hold(neutral, frames: 60)
+    }
+
 
     print("PASS: contextual completion filter, health wiring stays out of a healthy session; synthetic gaze completes calibration, selects the layout, composes ciao, gates dropout/pose and recovers a known drift; external insertion requires explicit destination; head-only calibration stays disabled; saved calibration is rechecked")
 

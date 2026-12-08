@@ -1,40 +1,69 @@
 import Foundation
 
-/// How far a 1% change in one input moves the prediction, in screen fractions.
+/// Is a calibration usable, or does it turn landmark noise into cursor jumps?
 ///
-/// This is the number that decides whether a calibration is *usable*, and it was missing.
-/// A fit can reproduce its own points perfectly and still be unusable if it earned that fit by
-/// putting huge, cancelling coefficients on two nearly identical columns: then a normal amount of
-/// landmark noise is amplified into a screen-wide jump, and the pointer breaks while the reported
-/// RMSE looks fine.
+/// The first version of this guard perturbed every input column by a fixed 0.01 and reported the
+/// largest screen movement. Measured, it **rejected healthy calibrations**: on a realistic face
+/// (eye columns spanning ±0.02, face box ±0.002, pose exactly 0) a 0.01 step on the face box is
+/// five standard deviations — a change that cannot occur — and the guard read 3-8× on models whose
+/// held-out error was 0.018, which is good.
 ///
-/// Measured on this user's saved profile (v8, left/right basis): **15.5x**. A 1% change in one
-/// pupil landmark moved the prediction 15% of the screen. The calibration then failed to
-/// reproduce even its own fifty points (26-81% error) because the residuals exploded and the
-/// Huber weights collapsed — the fit was degenerate, not merely imprecise.
+/// The user's log is that failure exactly: `amplification 16.42, unstable_points 0`. The fixations
+/// were clean; the measure of "unstable" was not.
 ///
-/// A well-conditioned fit sits at 2-3x, which is what the synthetic bench gives with the same eye
-/// correlation and real landmark noise.
+/// The honest question is not "how far does the pointer move for an arbitrary input step" but
+/// "how far does it move when this input moves by as much as it really moves". That is
+/// scale-free, comparable across columns, and it is the quantity the user feels.
+///
+/// Measured on the same bench:
+///
+/// | model | fixed 0.01 step | per one sigma |
+/// |---|---|---|
+/// | healthy (12 runs) | 3.1 – 7.9× | **0.12 – 0.19** |
+/// | the recorded degenerate profile | 8.2× | **0.465** |
+///
+/// The fixed step overlaps between the two groups, so no threshold on it can separate them. Per
+/// sigma the groups are 2.5× apart, and the threshold sits between them.
 public enum CalibrationStability {
 
-    /// Threshold above which a calibration is refused for being unstable rather than imprecise.
+    /// Largest screen movement, in screen fractions, produced by a **one-sigma** change in any
+    /// single input feature.
     ///
-    /// 6x leaves room for a genuinely high-tremor user while catching the degenerate fits, which
-    /// measured 15x. The number is a *guard*, not a tuning knob: going above it means the ridge
-    /// could not tame the design, and the honest response is to ask for a new calibration rather
-    /// than ship a mapping that turns noise into cursor jumps.
-    public static let maximumAmplification = 6.0
+    /// 0.30 is between the measured healthy band (0.12-0.19) and the measured degenerate profile
+    /// (0.465). Above it, ordinary landmark noise moves the pointer a third of the screen, which
+    /// is unusable; below it, the mapping is doing what a mapping should.
+    public static let maximumSigmaAmplification = 0.30
 
-    /// Worst amplification over the input columns of `probe`, measured at `step`.
-    public static func amplification(of calibration: Calibration, around probe: [Double],
-                                     step: Double = 0.01) -> Double {
-        guard let base = calibration.predict(probe) else { return .infinity }
+    /// One-sigma amplification: the worst screen movement per standard deviation of each input.
+    ///
+    /// The spread is taken from the calibration's own fixations, so it describes *this* face on
+    /// *this* camera rather than an assumption about scales. Columns with no spread are skipped
+    /// — a constant input cannot move anything, and that is the correct answer for it.
+    public static func sigmaAmplification(of calibration: Calibration,
+                                          over rows: [([Double], Point)]) -> Double {
+        guard let first = rows.first, rows.count > 2 else { return .infinity }
+        let n = min(first.0.count, calibration.wx.count)
+        guard n > 1 else { return .infinity }
+        let count = Double(rows.count)
+
+        var mean = [Double](repeating: 0, count: n)
+        for row in rows { for i in 0..<n { mean[i] += row.0[i] } }
+        mean = mean.map { $0 / count }
+
+        var spread = [Double](repeating: 0, count: n)
+        for i in 1..<n {
+            var total = 0.0
+            for row in rows { total += pow(row.0[i] - mean[i], 2) }
+            spread[i] = (total / count).squareRoot()
+        }
+
+        guard let base = calibration.predict(mean) else { return .infinity }
         var worst = 0.0
-        for column in 1..<probe.count {
-            var f = probe
-            f[column] += step
-            guard let moved = calibration.predict(f) else { continue }
-            let distance = moved.distance(base) / step
+        for i in 1..<n where spread[i] > 1e-9 {
+            var probe = mean
+            probe[i] += spread[i]
+            guard let moved = calibration.predict(probe) else { continue }
+            let distance = moved.distance(base)
             guard distance.isFinite else { return .infinity }
             worst = max(worst, distance)
         }
@@ -42,7 +71,8 @@ public enum CalibrationStability {
     }
 
     /// True when the mapping turns ordinary landmark noise into an unusable pointer.
-    public static func isDegenerate(_ calibration: Calibration, around probe: [Double]) -> Bool {
-        amplification(of: calibration, around: probe) > maximumAmplification
+    public static func isDegenerate(_ calibration: Calibration,
+                                    over rows: [([Double], Point)]) -> Bool {
+        sigmaAmplification(of: calibration, over: rows) > maximumSigmaAmplification
     }
 }

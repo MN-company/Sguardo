@@ -1819,23 +1819,36 @@ do {
 // the mapping was degenerate. Measured on the user's own saved profile.
 
 do {
-    // The real degenerate case, using the coefficients from this user's own saved profile.
+    // The real degenerate case, and a real healthy one, judged by the same measure.
     //
-    // Recorded verbatim from calibration-v8.json. Two columns that are the same signal (both
-    // pupils) carry coefficients of -2.15 and -13.98 that cancel; a 1% landmark change then moves
-    // the prediction 15% of the screen. Reproducing the numbers beats inventing a case: the first
-    // version of this check built a synthetic "degenerate" design that the ridge tamed perfectly
-    // (0.7x), which would have let the real defect through.
+    // The first version of this check used a fixed 0.01 input step. Measured, that metric gives
+    // 3-8x for *healthy* calibrations and 8.2x for the degenerate one — the groups overlap, so no
+    // threshold can separate them. It rejected the user's clean calibration twice. The per-sigma
+    // metric gives 0.12-0.19 for healthy and 0.465 for degenerate.
     var recorded = Calibration()
     recorded.wx = [0.29885, -4.61863, 3.75845, -0.50448, -6.63147, 0, 0, 0, -0.09994, 0.62301, 0.05061, 0.13115]
     recorded.wy = [1.03357, 4.35506, -2.15287, -4.41183, -13.98176, 0, 0, 0, 0.71810, -4.49008, -0.88357, 0.17798]
-    let recordedProbe = [1.0, -0.07571, 0.10079, -0.00925, 0.06403, 0, 0, 0,
-                         -0.02019, -0.16779, -0.14497, -0.01500]
-    let measuredAmplification = CalibrationStability.amplification(of: recorded, around: recordedProbe)
-    check(measuredAmplification > CalibrationStability.maximumAmplification,
-          String(format: "the recorded degenerate mapping is detected (%.1fx, limit %.0fx)",
-                 measuredAmplification, CalibrationStability.maximumAmplification))
-    check(CalibrationStability.isDegenerate(recorded, around: recordedProbe),
+
+    // The fixation spreads this profile was fitted on, from the same session.
+    var recordedRows: [([Double], Point)] = []
+    let probeMean = [1.0, -0.07571, 0.10079, -0.00925, 0.06403, 0, 0, 0,
+                     -0.02019, -0.16779, -0.14497, -0.01500]
+    for index in 0..<50 {
+        // The spreads measured on the app's own lattice: eye columns 0.06, face box 0.00036 —
+        // a ratio of 170, which is why a fixed input step could never judge this correctly.
+        let wobble = Double(index % 7 - 3) / 3.0
+        var f = probeMean
+        f[1] += wobble * 0.061; f[2] -= wobble * 0.057
+        f[3] += wobble * 0.061; f[4] -= wobble * 0.057
+        f[8] += wobble * 0.00036; f[9] -= wobble * 0.00034; f[10] += wobble * 0.00034
+        f[11] += wobble * 0.013
+        recordedRows.append((f, Point(0.5 + wobble * 0.1, 0.5)))
+    }
+    let measuredAmplification = CalibrationStability.sigmaAmplification(of: recorded, over: recordedRows)
+    check(measuredAmplification > CalibrationStability.maximumSigmaAmplification,
+          String(format: "the recorded degenerate mapping is detected (%.3f, limit %.2f)",
+                 measuredAmplification, CalibrationStability.maximumSigmaAmplification))
+    check(CalibrationStability.isDegenerate(recorded, over: recordedRows),
           "and the guard refuses it")
 
     // A healthy design must pass the same guard, or it would refuse every good calibration.
@@ -1854,10 +1867,10 @@ do {
     }
     var good = Calibration()
     if good.fitRobust(healthy, penaltyShape: FeatureLayout.penalties()) {
-        let probe = (0..<12).map { i in healthy.map { $0.0[i] }.reduce(0, +) / Double(healthy.count) }
-        let amplification = CalibrationStability.amplification(of: good, around: probe)
-        check(amplification <= CalibrationStability.maximumAmplification,
-              String(format: "a healthy calibration passes the guard (%.1fx)", amplification))
+        let amplification = CalibrationStability.sigmaAmplification(of: good, over: healthy)
+        check(amplification <= CalibrationStability.maximumSigmaAmplification,
+              String(format: "a healthy calibration passes the guard (%.3f <= %.2f)",
+                     amplification, CalibrationStability.maximumSigmaAmplification))
     } else {
         check(false, "a healthy calibration fits")
     }
