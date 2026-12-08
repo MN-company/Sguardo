@@ -367,6 +367,7 @@ struct Tile: Identifiable {
     var guidedLastCountedActivation: String?
     /// Private storage and bookkeeping for the contextual completion.
     var contextReadingStorage: String?
+    var contextSourcePID: Int32?
     var completionTask: Task<Void, Never>?
     var completionRequest: UUID?
     var lastCompletionRequest: Date?

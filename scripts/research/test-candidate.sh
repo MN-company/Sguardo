@@ -10,6 +10,7 @@ case "$mode" in
     bash scripts/check.sh
     bash scripts/check-composition.sh
     bash scripts/check-neural.sh
+    swift test
     swift run -c release gaze-bench --all
     bash scripts/research/setup-local.sh "${SG_PYTHON:-python3.12}"
     bash scripts/build-research-app.sh

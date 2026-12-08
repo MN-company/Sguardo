@@ -58,33 +58,20 @@ public enum ScreenContext {
     /// ScreenCaptureKit. It also makes the permission explicit: the first call triggers the
     /// system "Screen Recording" prompt, which is the correct place for the user to decide.
     @available(macOS 14.0, *)
-    public static func captureFrontWindow(excluding ownPID: pid_t = ProcessInfo.processInfo.processIdentifier) async -> (image: CGImage, app: String)? {
+    public static func captureFrontWindow(targetPID: pid_t? = nil, excluding ownPID: pid_t = ProcessInfo.processInfo.processIdentifier) async -> (image: CGImage, app: String)? {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let ours = content.windows.filter { window in
                 guard let app = window.owningApplication else { return false }
                 return app.processID != ownPID && window.frame.width > 200 && window.frame.height > 150
             }
-            // The frontmost application is the one the user is looking at. Choosing the largest
-            // window instead picked whatever reference document happened to be biggest, which
-            // the audit flagged: reading the wrong window is worse than reading nothing.
-            let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            let preferred = ours.filter { $0.owningApplication?.processID == frontmostPID }
-            guard let window = preferred.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
-                    ?? ours.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
-            else {
-                DiagnosticLog.shared.warning(.text, "screen_no_window")
+            // No fallback to an unrelated largest window. Refuse ambiguous targets.
+            guard let pid = targetPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  pid != ownPID else { return nil }
+            let candidates = ours.filter { $0.owningApplication?.processID == pid }
+            guard candidates.count == 1, let window = candidates.first else {
+                DiagnosticLog.shared.warning(.text, "screen_target_ambiguous", ["windows": candidates.count])
                 return nil
-            }
-            // Ambiguity is surfaced, not guessed: two windows of the same size from the same
-            // app means we cannot tell which conversation is meant.
-            let sameApp = ours.filter { $0.owningApplication?.processID == window.owningApplication?.processID }
-            if sameApp.count > 1 {
-                let areas = sameApp.map { $0.frame.width * $0.frame.height }
-                if let a = areas.max(), let b = areas.min(), abs(a - b) / max(a, 1) < 0.10 {
-                    DiagnosticLog.shared.warning(.text, "screen_ambiguous",
-                                                 ["windows": sameApp.count])
-                }
             }
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let configuration = SCStreamConfiguration()
@@ -199,10 +186,10 @@ public enum ScreenContext {
     /// On this machine: OCR of a full window is well under a second; the on-device model takes
     /// about 2.3 s after its first loadable call. Both are logged so a slow machine shows up as
     /// a number rather than a feeling.
-    public static func readScreenAndPropose() async -> (Reading, String?)? {
+    public static func readScreenAndPropose(targetPID: pid_t? = nil) async -> (Reading, String?)? {
         let started = Date()
         DiagnosticLog.shared.info(.text, "screen_read_started", ["model": modelAvailable])
-        guard let capture = await captureFrontWindow() else {
+        guard let capture = await captureFrontWindow(targetPID: targetPID) else {
             DiagnosticLog.shared.warning(.text, "screen_capture_failed")
             return nil
         }

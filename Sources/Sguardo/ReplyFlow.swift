@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 /// The reply-from-screen flow: read what is on screen, propose a sentence, let the user accept,
 /// edit or discard it with the same gaze gestures used everywhere else.
@@ -19,6 +20,11 @@ extension Model {
             status = "La lettura dello schermo richiede la webcam e i permessi."
             return
         }
+        guard let destination = insertion.target, !destination.isTerminated else {
+            status = "Scegli prima l'app della conversazione in Sistema → Destinazione."
+            return
+        }
+        let targetPID = destination.processIdentifier
         screenReplyStage = .reading
         screenProposals = []
         status = "Leggo lo schermo…"
@@ -32,14 +38,15 @@ extension Model {
         screenReplyRequest = requestID
         screenReplyTask = Task { [weak self] in
             guard let self else { return }
-            let result = await ScreenContext.readScreenAndPropose()
+            let result = await ScreenContext.readScreenAndPropose(targetPID: targetPID)
             guard !Task.isCancelled else {
                 DiagnosticLog.shared.info(.text, "screen_reply_cancelled", [:])
                 return
             }
             await MainActor.run {
                 // Late, stale or cancelled: anything that is not the current request is dropped.
-                guard self.screenReplyRequest == requestID, !Task.isCancelled else { return }
+                guard self.screenReplyRequest == requestID, !Task.isCancelled,
+                      self.insertion.target?.processIdentifier == targetPID else { return }
                 guard let result else {
                     self.screenReplyStage = .none
                     self.status = "Non riesco a leggere lo schermo. Apri la conversazione e riprova."
@@ -119,7 +126,14 @@ extension Model {
 
     /// Called when the composition reaches a word boundary. Cheap when disabled.
     func refreshContextSuggestion(now: Date, force: Bool = false) {
-        guard contextSuggestionEnabled, !demo, !calibrating else { return }
+        guard contextSuggestionEnabled, !demo, !shadow, !calibrating,
+              let destination = insertion.target, !destination.isTerminated else { return }
+        let targetPID = destination.processIdentifier
+        if contextSourcePID != targetPID {
+            completionTask?.cancel(); completionTask = nil; completionRequest = nil
+            conversationContext = nil; contextSuggestion = nil; lastCompletionDraft = nil
+            contextSourcePID = targetPID
+        }
         let pending = self.pending
         guard ContextCompletion.shouldRequest(draft: text,
                                               pendingGroups: pending,
@@ -129,7 +143,7 @@ extension Model {
         guard let conversation = conversationContext, !conversation.isEmpty else {
             // Read the screen once, on the first request, then reuse it until the user asks
             // for a refresh. Continuous capture is exactly what the specification forbids.
-            readConversationForCompletion(now: now)
+            readConversationForCompletion(now: now, targetPID: targetPID)
             return
         }
         guard lastCompletionDraft != text else { return }
@@ -143,21 +157,21 @@ extension Model {
             let suggestion = await ContextCompletion.request(draft: draftSnapshot, conversation: conversation)
             await MainActor.run {
                 guard let self, self.completionRequest == requestID,
-                      self.text == draftSnapshot else { return }
+                      self.text == draftSnapshot, self.insertion.target?.processIdentifier == targetPID else { return }
                 self.contextSuggestion = suggestion?.text
             }
         }
     }
 
     /// Reads the frontmost window once for completion. Explicit, bounded, cancellable.
-    private func readConversationForCompletion(now: Date) {
+    private func readConversationForCompletion(now: Date, targetPID: Int32) {
         guard completionTask == nil else { return }
         lastCompletionRequest = now
         let requestID = UUID()
         completionRequest = requestID
         completionTask = Task { [weak self] in
             let reading: ScreenContext.Reading?
-            if let captured = await ScreenContext.captureFrontWindow() {
+            if let captured = await ScreenContext.captureFrontWindow(targetPID: targetPID) {
                 let text = ScreenContext.read(captured.image)
                 reading = ScreenContext.Reading(text: text, usedModel: ScreenContext.modelAvailable,
                                                 source: captured.app, seconds: 0)
@@ -165,7 +179,8 @@ extension Model {
                 reading = nil
             }
             await MainActor.run {
-                guard let self, self.completionRequest == requestID else { return }
+                guard let self, self.completionRequest == requestID,
+                      self.insertion.target?.processIdentifier == targetPID else { return }
                 self.conversationContext = reading?.text
                 self.completionTask = nil
                 DiagnosticLog.shared.info(.text, "completion_context_ready",

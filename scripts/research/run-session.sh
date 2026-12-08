@@ -40,9 +40,12 @@ if [[ -n "${SG_BLAZE_ROOT:-}" ]]; then
 fi
 # Core ML is optional and must be compared on the identical original tensors.
 if [[ -n "${SG_COREML_MODEL:-}" ]]; then
+    swift build -c release --product gaze-coreml-check
+    NATIVE="$(swift build -c release --show-bin-path)/gaze-coreml-check"
     "${SG_BLAZE_PYTHON:?Set SG_BLAZE_PYTHON}" scripts/research/blazegaze_replay.py \
         "$SESSION/session.mov" "$SESSION/fixations.json" --upstream "${SG_BLAZE_ROOT:?Set SG_BLAZE_ROOT}" \
-        --coreml-model "$SG_COREML_MODEL" --parity-out "$OUT/coreml-parity.json" --out "$OUT/coreml.jsonl"
+        --coreml-model "$SG_COREML_MODEL" --parity-out "$OUT/coreml-parity.json" \
+        --native-parity-bin "$NATIVE" --native-parity-out "$OUT/coreml-native-parity.json" --out "$OUT/coreml.jsonl"
     # Keras and Core ML are the same expert: use them for parity, never as
     # two independent votes in the mixture. Keep the native export separate.
     echo "Core ML parity and timings: $OUT/coreml-parity.json"
