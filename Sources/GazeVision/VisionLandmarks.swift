@@ -6,14 +6,36 @@ import GazeCore
 
 /// Shared pixel-buffer entry point for the webcam and offline evaluation.
 public enum VisionLandmarks {
+    /// Opt-in: compute the head pose with the rectangles request before the landmarks pass.
+    ///
+    /// Off by default. The landmarks request alone never fills `yaw`/`pitch`/`roll` (the Vision
+    /// header attributes them to `VNDetectFaceRectanglesRequest`), so every observation so far
+    /// carried a placeholder pose. The rectangles pass costs one extra detector per frame; its
+    /// effect on latency and on the fit is a real-session measurement that has not been made,
+    /// so the switch is explicit and reversible.
+    public static let poseFromRectanglesKey = "sguardo.vision.poseFromRectangles"
+
     /// - Parameter preferLargestFace: when true, several faces are allowed and the largest,
     ///   most confident one is used (carer or bystander in frame). When false the scene is
     ///   refused as ambiguous, so the tracker never switches to another person by accident.
     public static func observation(in buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation = .up,
-                                   time: Double, preferLargestFace: Bool = false) -> Observation? {
+                                   time: Double, preferLargestFace: Bool = false,
+                                   poseFromRectangles: Bool = false) -> Observation? {
         let request=VNDetectFaceLandmarksRequest()
         do {
-            try VNImageRequestHandler(cvPixelBuffer:buffer,orientation:orientation).perform([request])
+            let handler = VNImageRequestHandler(cvPixelBuffer:buffer,orientation:orientation)
+            // Stage one, only when the pose is wanted: the rectangles request is the one that
+            // estimates the pose, and its observations are the documented input for landmarks.
+            // With the flag off this branch is not entered and the path is the historical one.
+            var poseCarriers: [VNFaceObservation] = []
+            if poseFromRectangles {
+                let rectangles = VNDetectFaceRectanglesRequest()
+                try handler.perform([rectangles])
+                poseCarriers = rectangles.results ?? []
+                guard !poseCarriers.isEmpty else { return nil }
+                request.inputFaceObservations = poseCarriers
+            }
+            try handler.perform([request])
             guard let faces=request.results, !faces.isEmpty else { return nil }
             let face: VNFaceObservation?
             if preferLargestFace {
@@ -29,6 +51,21 @@ public enum VisionLandmarks {
             guard let face, face.confidence > 0.55, let l=face.landmarks,
                   let le=l.leftEye, let re=l.rightEye,
                   let lp=l.leftPupil, let rp=l.rightPupil else { return nil }
+            // Vision documents nil as "the angle hasn't been computed". That is a different
+            // statement from zero, which means a level head, and the two were conflated by
+            // `?? 0`: the fit then saw three columns of exact zeros and the guard compared
+            // placeholder to placeholder forever. The pose is taken from the rectangles
+            // observation that *is* the selected face: the landmarks request answers its
+            // input observations one to one, in order, so the indices line up by construction.
+            // (An index-based match is what makes multi-face with the flag on keep working.)
+            let faceIndex = faces.firstIndex(where: { $0 === face })
+            let carrier = faceIndex.flatMap { poseCarriers.indices.contains($0) ? poseCarriers[$0] : nil }
+            let yawNumber = carrier?.yaw ?? face.yaw
+            let pitchNumber = carrier?.pitch ?? face.pitch
+            let rollNumber = carrier?.roll ?? face.roll
+            let poseAvailable = yawNumber != nil && pitchNumber != nil && rollNumber != nil
+            let yaw = yawNumber?.doubleValue ?? 0, pitch = pitchNumber?.doubleValue ?? 0, roll = rollNumber?.doubleValue ?? 0
+            guard abs(yaw)<0.75, abs(pitch)<0.65, abs(roll)<0.5 else { return nil }
             func relative(_ pupil: VNFaceLandmarkRegion2D,_ eye: VNFaceLandmarkRegion2D)->(Double,Double,Double)? {
                 let xs=eye.normalizedPoints.map{Double($0.x)}, ys=eye.normalizedPoints.map{Double($0.y)}
                 guard let xmin=xs.min(), let xmax=xs.max(), let ymin=ys.min(), let ymax=ys.max(),
@@ -46,8 +83,6 @@ public enum VisionLandmarks {
                 return ((px-ex)/width + 0.5, (py-ey)/vScale + 0.5, aspect)
             }
             guard let a=relative(lp,le), let b=relative(rp,re) else { return nil }
-            let yaw=face.yaw?.doubleValue ?? 0, pitch=face.pitch?.doubleValue ?? 0, roll=face.roll?.doubleValue ?? 0
-            guard abs(yaw)<0.75, abs(pitch)<0.65, abs(roll)<0.5 else { return nil }
             // Eye coordinates plus explicit head pose/translation/scale regressors.
             // Vision pupil estimates are NOT an IR pupil measurement.
             // 12th feature: the mean eyelid opening, as a separate regressor.
@@ -73,7 +108,7 @@ public enum VisionLandmarks {
                 rightEye: (face.landmarks?.rightEye?.normalizedPoints ?? []).map { CGPoint(x: $0.x, y: $0.y) },
                 faceBox: CGRect(x: box.origin.x, y: box.origin.y, width: box.size.width, height: box.size.height))
             return Observation(f, time: time, quality: Double(face.confidence),
-                               eyeGeometry: eyeLandmarks)
+                               eyeGeometry: eyeLandmarks, poseAvailable: poseAvailable)
         } catch { return nil }
     }
 }

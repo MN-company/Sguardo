@@ -477,6 +477,32 @@ private func checkSimulatedGaze(_ model: Model) {
     model.receive(stale, frameStart: stale.time, now: time)
     precondition(model.lastSample == lastFreshSample && model.gaze == nil && model.isDwellLocked,
                  "A frame older than the latency limit must clear tracking, even with usable landmarks")
+    // Pose availability (T02). A model fitted on placeholder pose columns (every profile before
+    // the rectangles pass) must refuse a frame whose pose *is* measured, and a model fitted on
+    // measured pose must refuse a placeholder. The refusal is observed through the dedicated
+    // counter (`poseRefusedFrames`), because the pointer state deliberately keeps the last
+    // accepted estimate. The identical feature vector is used both times, so the only variable
+    // is the availability flag — never the geometry, never the thresholds.
+    precondition(model.calibration.poseMeasured == false,
+                 "A calibration fed placeholder pose records that the pose was not measured")
+    precondition(model.poseRefusedFrames == 0, "a matching session refuses no frame for pose availability")
+    hold(neutral, frames: 60)
+    let pageBeforePoseMismatch = model.page
+    let lockedBeforePoseMismatch = model.isDwellLocked
+    let measuredPose = Observation([1, 0.25, 0.52, 0, 0, 0, 0, 0, 0, 0, 0, 0], time: time, quality: 0.99, poseAvailable: true)
+    model.receive(measuredPose, frameStart: measuredPose.time, now: time)
+    precondition(model.poseRefusedFrames == 1,
+                 "A frame with a measured pose is refused by a model fitted on placeholder pose")
+    model.calibration.poseMeasured = true
+    model.receive(Observation([1, 0.25, 0.52, 0, 0, 0, 0, 0, 0, 0, 0, 0], time: time + 0.01, quality: 0.99),
+                 frameStart: time + 0.01, now: time + 0.01)
+    precondition(model.poseRefusedFrames == 2,
+                 "A frame with a placeholder pose is refused by a model fitted on measured pose")
+    precondition(model.isDwellLocked == lockedBeforePoseMismatch && model.page == pageBeforePoseMismatch,
+                 "Refusing pose-mismatched frames changes neither the lock state nor the page")
+    model.calibration.poseMeasured = false
+    hold(neutral, frames: 60)
+    precondition(model.poseRefusedFrames == 2, "with the flag restored, frames are accepted again")
     let offsetBeforeSelection = model.driftOffset
     hold(neutral, frames: 60)
     // Cell 1 is "Scrivi" now that cell 0 is the reply door. The layout is compact here, so

@@ -71,7 +71,7 @@ public enum RefinedLandmarks {
         features[2] = refinedEyes.left.y
         features[3] = refinedEyes.right.x
         features[4] = refinedEyes.right.y
-        let observation = Observation(features, time: time, quality: face.quality)
+        let observation = Observation(features, time: time, quality: face.quality, poseAvailable: face.poseAvailable)
         return Result(observation: observation, refined: true, cropSize: crop.side)
     }
 

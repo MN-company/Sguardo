@@ -116,6 +116,18 @@ public enum FeatureLayout {
     /// Column indices the pose guard compares.
     public static var poseIndices: [Int] { Array(poseRange) }
 
+    /// Whether the head pose in a feature vector is a *measurement*.
+    ///
+    /// Vision fills yaw/pitch/roll only through `VNDetectFaceRectanglesRequest`; a landmarks-only
+    /// pass leaves them nil, and `?? 0` wrote that absence as three exact zeros. A zero that
+    /// means "the detector did not look" and a zero that means "the head is level" are the same
+    /// three bytes, so the observation carries the distinction explicitly and this is the one
+    /// place that reads it. `false` is the safe answer: an unmeasured pose is never treated as
+    /// a measurement, even when its values happen to be non-zero.
+    public static func poseIsMeasured(in features: [Double], poseAvailable: Bool) -> Bool {
+        poseAvailable && features.count == count && features[5..<8].allSatisfy(\.isFinite)
+    }
+
     /// Shrinkage per regressor, in **absolute** units.
     ///
     /// These numbers multiply the selected lambda, and the fit adds them to the normal matrix's
@@ -170,15 +182,43 @@ public struct Observation: Sendable {
     public var features: [Double]; public var time: Double; public var quality: Double
     /// Geometry of the face in image coordinates, when the extractor could provide it.
     public var eyeGeometry: EyeGeometry?
-    public init(_ features: [Double], time: Double, quality: Double, eyeGeometry: EyeGeometry? = nil) {
+    /// Whether yaw/pitch/roll in `features` came from a pose estimator.
+    ///
+    /// False means the extractor did not measure the pose (the landmarks-only Vision request
+    /// never does); the three columns are placeholders and must not be read as a level head.
+    /// Defaults to false so every existing caller — the MediaPipe adapter, the replay, the
+    /// fixtures — keeps its behaviour until it opts in.
+    public var poseAvailable: Bool
+    public init(_ features: [Double], time: Double, quality: Double, eyeGeometry: EyeGeometry? = nil,
+                poseAvailable: Bool = false) {
         self.features = features; self.time = time; self.quality = quality; self.eyeGeometry = eyeGeometry
+        self.poseAvailable = poseAvailable
     }
 }
 public struct Calibration: Codable, Sendable {
     public var wx: [Double] = []; public var wy: [Double] = []
     public var error: Double = 1
-    private enum CodingKeys: String, CodingKey { case wx, wy, error }
+    private enum CodingKeys: String, CodingKey { case wx, wy, error, poseMeasured }
     public init() {}
+
+    /// Whether the head-pose columns were a measurement when this model was fitted.
+    ///
+    /// Off for every profile saved before this field existed: the Vision landmarks-only pass
+    /// never measured a pose, so those columns were placeholders. A model fitted on placeholders
+    /// must not be applied to a frame whose pose *is* measured (the three columns would move
+    /// against coefficients fitted to constants), and the reverse is just as wrong. The
+    /// guard lives in the decision layer; this is only the fact it compares against.
+    public var poseMeasured: Bool = false
+
+    /// Decodes a file written before `poseMeasured` existed as "pose not measured", which is
+    /// what the landmarks-only extractor produced.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        wx = try c.decode([Double].self, forKey: .wx)
+        wy = try c.decode([Double].self, forKey: .wy)
+        error = try c.decode(Double.self, forKey: .error)
+        poseMeasured = (try? c.decode(Bool.self, forKey: .poseMeasured)) ?? false
+    }
     /// Predicts from **raw** features, applying the eye-basis change on the way in.
     ///
     /// This is the public boundary and the only place the basis is applied. The fitting code

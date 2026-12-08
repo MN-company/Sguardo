@@ -251,7 +251,8 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         } else {
             let coarse = VisionLandmarks.observation(
                 in: buffer, time: t,
-                preferLargestFace: UserDefaults.standard.bool(forKey: Self.multiFacePreferenceKey)
+                preferLargestFace: UserDefaults.standard.bool(forKey: Self.multiFacePreferenceKey),
+                poseFromRectangles: UserDefaults.standard.bool(forKey: VisionLandmarks.poseFromRectanglesKey)
             )
             // Second pass on a tight, upscaled crop of the eyes. It can only add detail:
             // if it finds nothing usable the coarse observation is returned unchanged.

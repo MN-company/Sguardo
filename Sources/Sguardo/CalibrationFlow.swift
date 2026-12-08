@@ -39,6 +39,7 @@ extension Model {
         retriedFitPoint = nil
         rows = []
         rowWeights = []
+        rowPoseMeasured = []
         validationFixations = []
         validationFeatures = []
         index = 0
@@ -400,6 +401,8 @@ extension Model {
         // Spread of this point's own samples: the basis for how much to trust it.
         let spread = Self.sampleSpread(collected)
         let weight = CalibrationQuality.collectionWeight(sampleSpread: spread)
+        // A row's pose counts as measured only if every sample behind it measured one.
+        let poseMeasured = collected.allSatisfy { FeatureLayout.poseIsMeasured(in: $0.features, poseAvailable: $0.poseAvailable) }
         let retryingValidation = validation && index == targets.count
         let retryingFit = !validation && index == targets.count
         let retryingRegion = retryingValidation ? retriedValidationRegion : nil
@@ -419,10 +422,12 @@ extension Model {
         } else if retryingFit, let outlier = retriedFitPoint, rows.indices.contains(outlier) {
             rows[outlier] = (mean, target)
             rowWeights[outlier] = weight
+            rowPoseMeasured[outlier] = poseMeasured
             stats.log("calibration_outlier_replaced", ["index": outlier])
         } else {
             rows.append((mean, target))
             rowWeights.append(weight)
+            rowPoseMeasured.append(poseMeasured)
         }
         collected = []
         stageStart = nil
@@ -500,6 +505,9 @@ extension Model {
         // so the user knows the calibration is being built on fewer points — and why.
         let stable = rows.indices.filter { rowWeights[$0] >= 0.45 }
         let dropped = rows.count - stable.count
+        // Which rows the fit below actually sees: the pose-availability flag is derived from
+        // exactly these, not from the points that were collected and then dropped.
+        var fittedRows = Array(rows.indices)
         if dropped > 0, stable.count >= 25 {
             let keptRows = stable.map { rows[$0] }
             let keptWeights = stable.map { rowWeights[$0] }
@@ -507,6 +515,7 @@ extension Model {
                 "dropped": dropped, "kept": keptRows.count,
                 "threshold_weight": 0.45
             ])
+            fittedRows = stable
             guard calibration.fitRobust(keptRows, penaltyShape: penalties,
                                         collectionWeights: keptWeights) else {
                 status = "Calibrazione fallita"
@@ -638,6 +647,12 @@ extension Model {
         // end and every frame was rejected as "head moved" — a silent, total tracking failure.
         let featureCount = rows.first?.0.count ?? FeatureLayout.count
         baseline = (0..<featureCount).map { i in rows.map { $0.0[i] }.reduce(0, +) / Double(rows.count) }
+        // The pose columns count as measured only if every row the fit saw carried a
+        // measurement; one placeholder among them makes the column a mixture, and the model is
+        // then fitted on neither. Recorded with the model so the frame guard compares like with
+        // like — and over the kept rows, so an unstable placeholder point that was dropped does
+        // not mislabel a fit that never saw it.
+        calibration.poseMeasured = fittedRows.allSatisfy { rowPoseMeasured[$0] }
         // Keep the fitted points: an online update is only accepted if it does not worsen the
         // mapping on them. Stored after the fit so they are the points that produced it.
         anchorPoints = rows.map { (features: $0.0, target: $0.1) }

@@ -246,3 +246,21 @@ lavori, è:
 L'errore misurato in uso non è più dominato dalla mappatura: è dominato dall'occhio. Il che
 significa che il prossimo lavoro utile **non è un altro modello** — è la conferma sul campo, con
 la prova guidata, che i numeri del banco valgano sul viso vero.
+
+## Aggiornamento 8 dicembre 2026 — la posa della testa (EXP-001)
+
+Il pose guard confrontava le colonne 5–7 della baseline con quelle del frame: con la posa mai
+misurata (la richiesta Vision a soli landmark non stima yaw/pitch/roll) le due parti erano lo
+stesso placeholder a zero, quindi il guard non ha mai potuto rifiutare nulla per posa reale.
+Le rejection "posa" registrate venivano tutte dalle colonne del riquadro del volto (8–10).
+
+Ora l'osservazione dichiara se la posa è una misura (`Observation.poseAvailable`), il modello
+registra su cosa è stato stimato (`Calibration.poseMeasured`, retrocompatibile con i profili
+v9: campo assente = non misurata) e un frame in disaccordo col modello è rifiutato con motivo
+(`pose_unmeasured`, contatore `poseRefusedFrames`). La richiesta a due stadi che stima la posa
+davvero è opt-in e resta inattiva finché non esiste una misura su persona.
+
+Effetto atteso (da confermare): con la colonna reale il fit può attribuire alla testa ciò che
+ora attribuisce agli occhi/riquadro; la firma reale del 12/12 — GCV al bordo massimo (λ=0.032)
+con inlier 0.41–0.46 e worst_hit_rate 0.37 — è coerente con regressori degradati. Il guard
+nuovo non cambia le soglie di ammissione della tastiera.

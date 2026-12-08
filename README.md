@@ -52,6 +52,7 @@ La composizione resta visibile dopo l'inserimento: un secondo invio esplicito pu
 
 - `Sources/GazeCore`: regressione robusta con ridge scelto per GCV, uno snap magnetico a isteresi, filtro adattivo anti-tremore, probabilità gaussiane dei riquadri, dwell con rilascio per spostamento, lessico locale, associazioni semantiche e contesto bigramma per l'aiuto alla frase.
 - `Sources/Sguardo`: webcam AVFoundation; occhi e pupille stimati da Vision; posa, traslazione e scala del viso come regressori; calibrazione temporizzata; UI a quattro regioni; inserimento tramite Accessibilità.
+- `docs/experiments/`: registro degli interventi con SHA, comandi, metriche e motivazione. `EXP-001` documenta la posa Vision: la richiesta a soli landmark non stima yaw/pitch/roll (l'header Vision li attribuisce a `VNDetectFaceRectanglesRequest`); le tre colonne erano placeholder a zero. Ora l'osservazione distingue "non misurata" da "zero", il fit registra cosa ha visto, e un frame in disaccordo col modello è rifiutato con motivo. La posa reale a due stadi è opt-in (`sguardo.vision.poseFromRectangles`, default off) finché non misurata su persona.
 - `Sources/GazeBench`: simulazioni ripetibili con seme fisso di bias, jitter e drift. Non riproducono immagini né inferenza Vision.
 - `Checks` e `scripts/check.sh`: controlli automatici eseguibili anche con i soli Command Line Tools. `Tests`: suite XCTest aggiuntiva eseguibile con `swift test` quando è disponibile Xcode completo; nessun test hardware implicito.
 

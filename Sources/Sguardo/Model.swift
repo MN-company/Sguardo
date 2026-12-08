@@ -351,6 +351,11 @@ struct Tile: Identifiable {
     var baseline = [Double]()
     /// Per-point trust from collection spread; feeds the robust fit.
     var rowWeights = [Double]()
+    /// Per-point: whether the fitted row carries a measured head pose. Parallel to `rows`.
+    /// The Vision landmarks-only pass never measures one, so this is false for every row until
+    /// the rectangles pass is enabled; the model records the fact and the frame guard refuses a
+    /// frame whose pose availability differs, rather than comparing placeholder to placeholder.
+    var rowPoseMeasured: [Bool] = []
     /// The calibration points kept for the transactional guard: an online update must not make
     /// the base mapping worse on the points it was fitted from.
     var anchorPoints: [(features: [Double], target: Point)] = []
@@ -373,6 +378,11 @@ struct Tile: Identifiable {
     /// the log showed five fits in twenty seconds, each dropping one point, never reaching the
     /// verification. See `refitCalibration`.
     var fitAttempts = 0
+    /// Frames refused because their pose availability disagreed with the fitted model
+    /// (`pose_unmeasured`). With the rectangles pass off this stays at zero for a
+    /// landmarks-only tracker; a rising count means the extractor and the model disagree,
+    /// which is the signal for when the flag may (or must not) be turned on.
+    private(set) var poseRefusedFrames = 0
     /// Throttles the "waiting for a retry" notice, so it does not churn the status line.
     var lastRetryNotice = 0.0
     /// Frames that arrived while a drift anchor was being collected. Distinguishes "the camera
@@ -1102,6 +1112,18 @@ struct Tile: Identifiable {
             ])
             status = "Il modello non corrisponde al segnale: ricalibra (o annulla con Esc)."
             resetTracking()
+            return
+        }
+        // A pose the extractor did not measure is not a pose of zero: compare like with like.
+        // A model fitted on measured pose cannot be applied to placeholder columns, and a
+        // model fitted on placeholders (every profile saved before the pose was measured)
+        // must not suddenly see the three columns move. Either way the frame is refused with
+        // a reason, instead of passing a guard that compares a number to its own placeholder.
+        let framePoseMeasured = FeatureLayout.poseIsMeasured(in: o.features, poseAvailable: o.poseAvailable)
+        guard framePoseMeasured == calibration.poseMeasured else {
+            result = .rejectedPose
+            poseRefusedFrames += 1
+            stats.log("pose_unmeasured", ["frame": framePoseMeasured, "model": calibration.poseMeasured])
             return
         }
         guard pose.allSatisfy({ abs(baseline[$0] - o.features[$0]) < 0.14 }) else {

@@ -2081,4 +2081,26 @@ do {
           "the floor is not so small that any wobble passes")
 }
 
+
+// MARK: - Pose availability (T02)
+//
+// Vision populates yaw/pitch/roll only through VNDetectFaceRectanglesRequest. The landmarks
+// request alone leaves them nil, and `?? 0` turned "not measured" into a column of exact zeros
+// that was indistinguishable from a face looking straight at the camera. The observation now
+// says whether the pose was measured at all, so the guard can refuse "unknown" and accept "zero"
+// on purpose rather than by accident.
+do {
+    let noPose = Observation([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], time: 0, quality: 0.9)
+    check(noPose.poseAvailable == false, "an observation built without a pose reports it as unavailable")
+    let measured = Observation([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], time: 0, quality: 0.9, poseAvailable: true)
+    check(measured.poseAvailable, "an observation built with a measured pose reports it as available")
+    check(FeatureLayout.poseIsMeasured(in: measured.features, poseAvailable: measured.poseAvailable),
+          "a measured pose of exactly zero is a measurement, not a placeholder")
+    check(!FeatureLayout.poseIsMeasured(in: noPose.features, poseAvailable: noPose.poseAvailable),
+          "an unmeasured pose is never treated as a measurement, whatever its values")
+    let tilted = Observation([1, 0, 0, 0, 0, 0.2, -0.1, 0.05, 0, 0, 0, 0], time: 0, quality: 0.9, poseAvailable: true)
+    check(FeatureLayout.poseIsMeasured(in: tilted.features, poseAvailable: true), "a non-zero measured pose is measured")
+    check(!FeatureLayout.poseIsMeasured(in: tilted.features, poseAvailable: false),
+          "pose values without an availability flag are not trusted as a measurement")
+}
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")
