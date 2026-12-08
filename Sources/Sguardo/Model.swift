@@ -265,6 +265,9 @@ struct Tile: Identifiable {
     /// How many consecutive drift checks have been attempted in this session. A failed check
     /// retries once before the app asks for a full calibration.
     var driftAttempts = 0
+    /// When a calibration was last restarted because the window geometry changed. See
+    /// `handleWindowGeometryChange`: the white panel makes every calibration a geometry change.
+    var lastCalibrationRestart = 0.0
     /// Frames that arrived while a drift anchor was being collected. Distinguishes "the camera
     /// saw nothing" from "the eye was not settled enough": with no face this stays at zero and
     /// the failure is a camera or posture problem, not a measurement one.
@@ -273,11 +276,16 @@ struct Tile: Identifiable {
     var driftRejections: [String: Int] = [:]
     // Moving phase of calibration (see PursuitFlow).
     @Published var pursuitActive = false
-    @Published var pursuitResult: MotionCheck.Pursuit?
+    @Published var pursuitResult: MotionCheck.SaccadeResult?
     @Published var pursuitNote = ""
     var pursuitSamples: [(time: Double, target: Point, reported: Point)] = []
     var pursuitStart: Double?
     var pursuitFilter = AdaptiveFilter()
+    var pursuitTimeout: Task<Void, Never>?
+    var pursuitFramesSeen = 0
+    /// The saccade pass replaced the circle: jumps measure latency without the eye's own lag.
+    var useSaccadePass = false
+    @Published var pursuitLatency: MotionCheck.SaccadeResult?
     /// Scalar applied to every prediction, from the measured gain. 1 = no correction.
     @Published var pursuitGainFactor = 1.0
 
@@ -392,6 +400,16 @@ struct Tile: Identifiable {
         if calibrating {
             // Moving before the first sample is harmless. Never mix samples across geometries.
             guard stageStart != nil || !rows.isEmpty || !firstAnchorSamples.isEmpty else { return }
+            // Nor may a restart restart itself. The white panel a calibration shows is itself a
+            // geometry change, and the log recorded four `begin` events in 700 ms from this
+            // loop: restart → resize → restart. One restart per second is enough for the real
+            // case (a window dragged mid-calibration) and impossible to sustain as a loop.
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastCalibrationRestart > 1.0 else { return }
+            lastCalibrationRestart = now
+            DiagnosticLog.shared.info(.calibration, "restart_geometry", [
+                "rows": rows.count, "rebuilding": true
+            ])
         }
         beginCalibration()
     }
@@ -709,6 +727,14 @@ struct Tile: Identifiable {
         beginCalibration()
     }
 
+    /// Guards against a calibration being restarted by the very geometry change it caused.
+    ///
+    /// The log shows four `begin` events in 700 ms. The chain: `beginCalibration` shows the white
+    /// panel, the panel change resizes the board, `didResize` calls this method, and the guard
+    /// "nothing collected yet, so moving is harmless" let it through — because a calibration
+    /// that has just started has collected nothing. Each restart caused another resize. The
+    /// single guard below is the one that was missing: a restart is only honoured when there is
+    /// really something to discard.
     private func handleTrackingGap(now: Double) {
         if driftAnchor != nil { driftRejections["no_frame", default: 0] += 1 }
         if now - lastSample > 0.3 {

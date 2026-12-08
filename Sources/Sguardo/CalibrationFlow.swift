@@ -76,8 +76,11 @@ extension Model {
             calibrationProgress = 0
             elapsed = 0
             status = "Calibrazione in pausa. Premi Spazio per riprendere, Esc per annullare."
-            calibrationMessage = "In pausa · Spazio per riprendere · Esc per annullare"
+            calibrationMessage = calibrationPausedMessage
+            // `total` is 0 during the moving phase because it has no target list; logging it
+            // bare made the pause look like a calibration of zero points.
             DiagnosticLog.shared.info(.calibration, "pause", [
+                "phase": calibrationPhaseName,
                 "point": index, "total": targets.count, "drift_anchor": driftAnchor ?? -1,
                 "discarded_samples": collected.count + driftSamples.count
             ])
@@ -87,18 +90,45 @@ extension Model {
             status = "Ripreso."
             if driftAnchor != nil { armDriftTimeout() }
             DiagnosticLog.shared.info(.calibration, "resume", [
+                "phase": calibrationPhaseName,
                 "point": index, "drift_anchor": driftAnchor ?? -1
             ])
         }
     }
 
-    /// Drops whatever was collected for the point in progress and restarts its settle.
+    /// Which stage the pause interrupted. Used by the messages and the log, because the three
+    /// stages have different clocks and a pause means something different in each.
+    var calibrationPhaseName: String {
+        if pursuitActive { return "pursuit" }
+        if driftAnchor != nil { return "drift" }
+        if validation { return "verification" }
+        return "grid"
+    }
+
+    private var calibrationPausedMessage: String {
+        switch calibrationPhaseName {
+        case "pursuit": return "In pausa · Spazio per riprendere il giro · Esc per annullare"
+        case "drift": return "In pausa · Spazio per riprendere la verifica · Esc per annullare"
+        default: return "In pausa · Spazio per riprendere · Esc per annullare"
+        }
+    }
+
+    /// Drops whatever was collected for the stage in progress and restarts it.
     private func restartCurrentPoint() {
         stageStart = nil
         collected.removeAll(keepingCapacity: true)
         driftSamples.removeAll(keepingCapacity: true)
         calibrationProgress = 0
         elapsed = 0
+        if pursuitActive {
+            // The circle restarts from the beginning. Resuming mid-circle would ask the eye to
+            // find a dot that has moved on, and the samples either side of the break would
+            // describe two different phases of the same motion.
+            pursuitSamples.removeAll(keepingCapacity: true)
+            pursuitStart = nil
+            pursuitFilter.reset()
+            target = MotionCheck.circleTarget(at: 0)
+        }
     }
 
     /// Rebuilds the prompt for the point currently shown, after a pause replaced it.

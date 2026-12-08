@@ -46,10 +46,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         // a row is the most eye-tiring part of the app and the only way out used
                         // to be Escape, which discarded the work: a break had to be impossible.
                         // Space is free here because during calibration nothing else wants it.
-                        if event.keyCode == 49, model.calibrating {   // Space
+                        // `isARepeat` matters more than it looks. Holding Space sends a keyDown
+                        // every ~100 ms, and each one used to toggle: the log shows pause and
+                        // resume alternating ten times a second, which reads as "the app froze
+                        // when I pressed Space". One press, one toggle.
+                        if event.keyCode == 49, model.calibrating, !event.isARepeat {
                             Task { @MainActor in model.toggleCalibrationPause() }
                             return nil
                         }
+                        if event.keyCode == 49, model.calibrating { return nil }
                         let isLessThan = event.characters == "<"
                             || event.charactersIgnoringModifiers == "<"
                             || (event.keyCode == 10 && !event.modifierFlags.contains(.shift))
@@ -271,20 +276,22 @@ struct Board: View {
                 .position(x: size.width * model.guidedTarget.x, y: size.height * model.guidedTarget.y)
                 .accessibilityLabel("Punto della prova guidata")
         } else if model.pursuitActive || model.motionActive {
-            // A moving dot, not a static ring: the eye must follow it to expose the lag and the
-            // gain. During calibration this is the pursuit phase, and the dot traces a circle.
-            // The trail of the circle, drawn faintly, so the eye can anticipate the path
-            // instead of chasing it: pursuit is much more accurate when the trajectory is known.
-            Circle()
-                .stroke(model.calibrationUsesWhiteBackground
-                        ? Color.black.opacity(0.10) : Color.cyan.opacity(0.12),
-                        lineWidth: 1.5)
-                .frame(width: size.width * MotionCheck.circleRadius * 2,
-                       height: size.width * MotionCheck.circleRadius * 2)
-                .position(x: size.width * MotionCheck.circleCentre.x,
-                          y: size.height * MotionCheck.circleCentre.y)
-                .allowsHitTesting(false)
-                .opacity(model.pursuitActive ? 1 : 0)
+            // A moving dot, not a static ring: the eye must follow it to expose the lag.
+            //
+            // During calibration this is the saccade pass: the dot *jumps* between grid points
+            // and holds, five across then the next row and back, then the two diagonals. Every
+            // point already visited is shown faintly, so the eye can see where it is going and
+            // the pass reads as a path rather than as a dot that teleports.
+            ForEach(Array(MotionCheck.saccadePoints.enumerated()), id: \.offset) { index, point in
+                Circle()
+                    .fill(model.calibrationUsesWhiteBackground
+                          ? Color.black.opacity(0.12) : Color.cyan.opacity(0.18))
+                    .frame(width: 7, height: 7)
+                    .position(x: size.width * point.x, y: size.height * point.y)
+                    .allowsHitTesting(false)
+                    .opacity(model.pursuitActive ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
             Circle()
                 .fill(.cyan)
                 .frame(width: 26, height: 26)

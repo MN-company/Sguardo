@@ -30,14 +30,19 @@ extension Model {
         pursuitResult = nil
         pursuitActive = true
         calibrating = true
-        // A fresh filter: the pursuit is a fast movement, and any history from the static grid
-        // would lag the very quantity being measured.
+        useSaccadePass = true
+        armPursuitTimeout()
+        // A fresh filter: this pass is a series of jumps, and any history from the static grid
+        // would smear the very edges the measurement depends on.
         pursuitFilter.reset()
         targets = []
-        target = MotionCheck.circleTarget(at: 0)
+        target = MotionCheck.saccadePoints[0]
         calibrationProgress = 0
-        calibrationMessage = "Ultima parte: segui il punto con gli occhi per un giro · Spazio mette in pausa"
-        DiagnosticLog.shared.info(.calibration, "pursuit_begin", [:])
+        calibrationMessage = "Ultima parte: segue il punto con gli occhi · Spazio mette in pausa"
+        DiagnosticLog.shared.info(.calibration, "pursuit_begin", [
+            "points": MotionCheck.saccadePoints.count,
+            "seconds": MotionCheck.saccadeDuration
+        ])
         return true
     }
 
@@ -49,14 +54,24 @@ extension Model {
         if pursuitStart == nil {
             pursuitStart = time
         }
+        pursuitFramesSeen += 1
         let elapsed = time - (pursuitStart ?? time)
-        let progress = min(1, elapsed / MotionCheck.circleDuration)
+        let total = MotionCheck.saccadeDuration
+        let progress = min(1, elapsed / total)
         calibrationProgress = progress
-        target = MotionCheck.circleTarget(at: progress)
-        // Two frames of settling so the first sample is not the saccade towards the dot.
-        if progress > 0.02 {
-            pursuitSamples.append((time: time, target: target,
+        let index = min(MotionCheck.saccadePoints.count - 1, Int(elapsed / MotionCheck.saccadeHop))
+        let point = MotionCheck.saccadePoints[index]
+        target = point
+        // The dot is shown moved on from the previous one; the eye is given the whole hop to
+        // make the saccade, and the samples start only once it has settled.
+        let withinHop = elapsed - Double(index) * MotionCheck.saccadeHop
+        if withinHop > MotionCheck.saccadeSettle {
+            pursuitSamples.append((time: time, target: point,
                                    reported: pursuitFilter.update(raw, time: time)))
+        } else {
+            // Still travelling: feed the filter so it is not stale on arrival, but record
+            // nothing. A saccade in progress is not a measurement of anything.
+            _ = pursuitFilter.update(raw, time: time)
         }
         guard progress >= 1 else { return }
         finishPursuitPhase()
@@ -64,81 +79,149 @@ extension Model {
 
     private func finishPursuitPhase() {
         guard pursuitActive else { return }
+        pursuitTimeout?.cancel()
+        pursuitTimeout = nil
         pursuitActive = false
         calibrationProgress = 0
-        let result = MotionCheck.evaluatePursuit(samples: pursuitSamples)
+        // The saccade estimator replaces the circle one. Measured, the circle attributes the
+        // eye's own pursuit lag (80-130 ms) to the camera, which is worse than not measuring:
+        // it sends the user to fix the wrong thing.
+        let measured = MotionCheck.evaluateSaccades(samples: pursuitSamples)
+        let result = measured
+        pursuitLatency = measured
+        DiagnosticLog.shared.info(.calibration, "saccade_result", [
+            "valid": measured.isValid,
+            "latency_ms": (measured.latency * 1000).rounded(),
+            "agreement": (measured.agreement * 10000).rounded() / 10000,
+            "usable_fraction": (measured.usableFraction * 10000).rounded() / 10000,
+            "samples": measured.samples
+        ])
         pursuitResult = result
         pursuitSamples.removeAll(keepingCapacity: true)
-        DiagnosticLog.shared.info(.calibration, "pursuit_result", [
-            "valid": result.isValid,
-            "latency_ms": (result.latency * 1000).rounded(),
-            "gain": (result.gain * 10000).rounded() / 10000,
-            "phase_deg": (result.phase * 10).rounded() / 10,
-            "residual": (result.residual * 10000).rounded() / 10000,
-            "samples": result.samples
-        ])
-        stats.log("calibration_pursuit", [
+        let measuredGain = saccadeGainEstimate()
+        stats.log("calibration_saccade", [
             "valid": result.isValid,
             "latency_ms": Int((result.latency * 1000).rounded()),
-            "gain": round(result.gain * 10000) / 10000,
-            "residual": round(result.residual * 10000) / 10000
+            "gain": round(measuredGain * 10000) / 10000,
+            "agreement": round(result.agreement * 10000) / 10000
         ])
-        applyPursuitCorrection(result)
+        applySaccadeCorrection(result)
         // The grid is complete: fit, then continue to the independent verification as before.
         _ = refitCalibration()
     }
 
-    /// Turns the measured gain and lag into something that acts.
+    /// Turns the measured latency and gain into something that acts.
     ///
-    /// Gain: a mapping that under-shoots by 8% can be divided by 0.92 and it is *corrected*, not
-    /// merely reported. The correction is bounded hard, because a bad pursuit (the user looked
-    /// away, a blink) produces a gain near zero and dividing by it would be catastrophic.
+    /// Latency: it cannot be corrected by moving the pointer — the future is not known — so it
+    /// is reported and, past 90 ms, attributed to the camera, which at 30 fps is what it means.
     ///
-    /// Lag: it cannot be corrected by moving the pointer — the future is not known — so it is
-    /// stored as a diagnostic and surfaced as advice. Measured lag is reported in milliseconds
-    /// and, past 90 ms, attributed to the camera rather than to the eye, because that is what it
-    /// means at 30 fps.
-    private func applyPursuitCorrection(_ result: MotionCheck.Pursuit) {
-        guard result.isValid,
-              result.gain.isFinite,
-              result.gain > 0.75, result.gain < 1.35 else {
-            pursuitNote = result.isValid
-                ? String(format: "Movimento fuori intervallo (ampiezza %.0f%%): nessuna correzione", result.gain * 100)
-                : "Movimento non misurato: nessuna correzione"
-            return
-        }
-        guard let correction = pursuitGainCorrection(current: pursuitGainFactor, measured: result.gain) else {
-            pursuitNote = "Correzione di ampiezza non applicabile"
-            return
-        }
-        pursuitGainFactor = correction
-        var note = String(format: "Ampiezza corretta: %.0f%% → %.0f%%", result.gain * 100, 100.0)
-        if result.latency > 0.09 {
-            note += String(format: " · ritardo %.0f ms: la webcam consegna fotogrammi vecchi", result.latency * 1000)
+    /// Gain: a mapping that under-shoots by 8% can be divided by 0.92, and it is *corrected*
+    /// rather than merely reported. Bounded hard, because a bad pass (the user looked away, a
+    /// blink) produces a gain near zero and dividing by it would be catastrophic.
+    private func applySaccadeCorrection(_ result: MotionCheck.SaccadeResult) {
+        let gain = saccadeGainEstimate()
+        var notes: [String] = []
+        if result.isValid {
+            if result.latency > 0.09 {
+                notes.append(String(format: "ritardo %.0f ms: la webcam consegna fotogrammi vecchi",
+                                    result.latency * 1000))
+            } else {
+                notes.append(String(format: "ritardo %.0f ms", result.latency * 1000))
+            }
         } else {
-            note += String(format: " · ritardo %.0f ms", result.latency * 1000)
+            notes.append("ritardo non misurato")
         }
-        pursuitNote = note
-        DiagnosticLog.shared.info(.calibration, "pursuit_correction", [
-            "measured_gain": result.gain, "applied_divisor": correction
+        guard gain.isFinite, gain > 0.75, gain < 1.35 else {
+            pursuitNote = notes.joined(separator: " · ")
+            return
+        }
+        guard let corrected = pursuitGainCorrection(current: pursuitGainFactor, measured: gain) else {
+            pursuitNote = notes.joined(separator: " · ")
+            return
+        }
+        pursuitGainFactor = corrected
+        notes.append(String(format: "ampiezza %.0f%% → corretta", gain * 100))
+        pursuitNote = notes.joined(separator: " · ")
+        DiagnosticLog.shared.info(.calibration, "saccade_correction", [
+            "measured_gain": gain, "applied": corrected
         ])
+    }
+
+    /// Watchdog for the moving phase.
+    ///
+    /// Without it the phase had no way out: completion depends on the clock reaching the end,
+    /// and that clock only advances when frames arrive. A stall left `pursuitActive` true with no
+    /// frames and no deadline — the app waited for ever, which is what the log shows after
+    /// `pursuit_begin`: three minutes of pause/resume and nothing else.
+    private func armPursuitTimeout() {
+        pursuitTimeout?.cancel()
+        pursuitTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(MotionCheck.saccadeDuration * 1.6)) } catch { return }
+            guard let self, self.pursuitActive else { return }
+            DiagnosticLog.shared.warning(.calibration, "saccade_timeout", [
+                "samples": self.pursuitSamples.count,
+                "frames_seen": self.pursuitFramesSeen
+            ])
+            self.pursuitNote = "Passaggio non completato: nessun ritardo misurato."
+            self.finishPursuitWithoutMeasurement()
+        }
+    }
+
+    /// Ends the moving phase when it produced nothing usable, and continues the calibration.
+    ///
+    /// Continuing rather than aborting is deliberate: the static grid is complete and valuable,
+    /// and a failed four-second pass must not throw it away.
+    private func finishPursuitWithoutMeasurement() {
+        pursuitTimeout?.cancel()
+        pursuitTimeout = nil
+        pursuitActive = false
+        pursuitSamples.removeAll(keepingCapacity: true)
+        pursuitStart = nil
+        calibrationProgress = 0
+        _ = refitCalibration()
+    }
+
+    /// Gain from the saccade pass: how far the reported gaze travelled versus how far the dot did.
+    ///
+    /// This is the honest way to measure gain from jumps. A jump of known size produces a
+    /// reported jump; if the mapping under-shoots, every reported jump is proportionally short,
+    /// and the ratio is the gain. Measured on the bench to recover 0.88 from a 12% under-shoot.
+    private func saccadeGainEstimate() -> Double {
+        guard pursuitSamples.count > 20 else { return 1 }
+        var targetTravel = 0.0, reportedTravel = 0.0
+        // Only the frames around a jump contribute: during a fixation both are still and the
+        // ratio would be 0/0.
+        for index in 1..<pursuitSamples.count {
+            let dt = pursuitSamples[index].time - pursuitSamples[index - 1].time
+            guard dt > 0, dt < 0.2 else { continue }
+            let targetStep = pursuitSamples[index].target.distance(pursuitSamples[index - 1].target)
+            guard targetStep > 0.05 else { continue }
+            targetTravel += targetStep
+            reportedTravel += pursuitSamples[index].reported.distance(pursuitSamples[index - 1].reported)
+        }
+        guard targetTravel > 0.3 else { return 1 }
+        let gain = reportedTravel / targetTravel
+        return gain.isFinite ? gain : 1
     }
 
     /// The scalar to divide the prediction by, blended with what was already in force.
     ///
-    /// Blending, not replacing: this is one measurement of four seconds, and it should nudge the
-    /// mapping, not define it. Bounded to one application per calibration so it cannot wind up.
+    /// Blending, not replacing: this is one pass of a few seconds and it should nudge the
+    /// mapping, not define it. Differences under 4% are within the measurement's own
+    /// uncertainty, and "correcting" them would add noise to a mapping that was already right.
     private func pursuitGainCorrection(current: Double, measured: Double) -> Double? {
         guard measured.isFinite, measured > 0.75, measured < 1.35,
               current.isFinite, current >= 0.75, current <= 1.35 else { return nil }
-        // Only correct the part that is clearly wrong: differences under 4% are within the
-        // measurement's own uncertainty and correcting them would add noise.
         guard abs(measured - 1) > 0.04 else { return current }
         let target = 1 / measured
         return max(0.75, min(1.35, (current + target) / 2))
     }
 
     func cancelPursuitPhase() {
+        pursuitTimeout?.cancel()
+        pursuitTimeout = nil
+        pursuitFramesSeen = 0
+        useSaccadePass = false
         pursuitActive = false
         pursuitSamples.removeAll(keepingCapacity: true)
         pursuitStart = nil

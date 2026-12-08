@@ -119,7 +119,7 @@ struct SettingsView: View {
                     Text(String(format: "×%.3f", model.pursuitGainFactor))
                         .monospacedDigit()
                 }
-                Text("Durante la calibrazione un punto gira in cerchio per quattro secondi. Serve perché i punti fermi non possono vedere due errori: il ritardo della pipeline e un'ampiezza sbagliata. L'ampiezza viene corretta subito; il ritardo viene misurato e, se alto, attribuito alla webcam.")
+                Text("Durante la calibrazione il punto salta fra i nodi della griglia e si ferma su ciascuno. Serve perché i punti fermi non possono vedere due errori: il ritardo della pipeline e un'ampiezza sbagliata. Il salto è una saccade — un movimento balistico che non ha ritardo proprio — quindi quello che si misura è il ritardo della webcam, non quello dell'occhio. Un cerchio da seguire, provato prima, sommava i due e attribuiva alla webcam un ritardo che era dell'occhio.")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Deriva applicata") {
                     Text(model.driftTransform.isIdentity

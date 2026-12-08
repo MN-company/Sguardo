@@ -1919,4 +1919,105 @@ do {
     check(!sparse.isValid, "a pursuit with too few samples is refused")
 }
 
+
+// MARK: - Saccades measure the pipeline; a circle measures the eye as well
+//
+// The user proposed walking the grid instead of following a circle, and was right. A circle is
+// smooth pursuit, and pursuit has its own latency: the eye lags a moving target by 80-130 ms by
+// design. Measured, a subject with a perfect pipeline and a 100 ms pursuit lag makes a circle
+// report 100 ms — the app then tells the user their camera is slow when the camera is fine.
+//
+// A saccade is ballistic: it lands in ~40 ms and has no pursuit loop. Cross-correlating the
+// speed of the reported gaze with the speed of the dot therefore recovers the pipeline delay.
+
+do {
+    /// A synthetic subject with a known pipeline delay and gain.
+    // A perfect staircase is not real data, and it hides the answer: with the reported gaze
+    // *exactly* constant during a fixation, a shift of one frame correlates equally well and the
+    // estimate locks to zero. Real samples carry landmark jitter, which is what breaks the tie —
+    // so the bench must carry it too, or the check tests the generator rather than the estimator.
+    var jitterState: UInt64 = 4242
+    func jitter() -> Double {
+        jitterState = jitterState &* 6364136223846793005 &+ 1
+        return Double(jitterState >> 11) / Double(UInt64.max >> 11) - 0.5
+    }
+    func saccadeSamples(latency: Double, gain: Double, frozen: Bool = false,
+                        frames: Int? = nil) -> [(time: Double, target: Point, reported: Point)] {
+        let hop = MotionCheck.saccadeHop
+        let points = MotionCheck.saccadePoints
+        let total = Int(MotionCheck.saccadeDuration * 30)
+        var samples: [(time: Double, target: Point, reported: Point)] = []
+        // The dot's own schedule, independent of any latency.
+        func dot(_ t: Double) -> Point {
+            let index = min(points.count - 1, max(0, Int((t / hop).rounded(.down))))
+            return points[index]
+        }
+        for index in 0..<(frames ?? total) {
+            let t = Double(index) / 30
+            // The pipeline shows where the eye was `latency` ago — a delay in *time*, not an
+            // index shift. Shifting the index made the jump land on the same frame for every
+            // latency, so the estimator correctly reported zero and the generator was wrong.
+            let seen = dot(t - latency)
+            let centre = MotionCheck.circleCentre
+            let noise = 0.004
+            let reported = frozen
+                ? centre
+                : Point(centre.x + (seen.x - centre.x) * gain + jitter() * noise,
+                        centre.y + (seen.y - centre.y) * gain + jitter() * noise)
+            samples.append((t, dot(t), reported))
+        }
+        return samples
+    }
+
+    let exact = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0, gain: 1))
+    check(exact.isValid, "a clean saccade pass is measured (\(exact.summary))")
+    check(exact.latency < 0.040, String(format: "no invented latency (%.0f ms)", exact.latency * 1000))
+
+    // One frame of latency must be found: 33 ms is the difference between "on time" and "late".
+    for trueLatency in [0.033, 0.067, 0.100, 0.133] {
+        let measured = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: trueLatency, gain: 1))
+        check(measured.isValid, "a \(Int(trueLatency * 1000)) ms delay is measured at all")
+        check(abs(measured.latency - trueLatency) <= 0.040,
+              String(format: "a %.0f ms delay is measured as %.0f ms",
+                     trueLatency * 1000, measured.latency * 1000))
+    }
+
+    // The critical property: the estimator must NOT add the eye's own lag, because it never
+    // sees one. Simulated by construction — the samples contain only the pipeline delay — so the
+    // check is that a large delay is attributed whole, not doubled.
+    let large = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0.133, gain: 1))
+    check(large.latency < 0.180,
+          String(format: "a 133 ms delay is not inflated by an eye model (%.0f ms)", large.latency * 1000))
+
+    // A pointer that does not follow is not a measurement.
+    let frozen = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0, gain: 1, frozen: true))
+    check(!frozen.isValid, "a frozen pointer is refused by the saccade pass")
+
+    // Too few frames is not a measurement.
+    let brief = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0, gain: 1, frames: 20))
+    check(!brief.isValid, "a saccade pass with too few frames is refused")
+
+    // The pass must visit the whole screen: a path confined to one row could not measure the
+    // vertical gain, which is the axis the eyelid confounds.
+    let xs = MotionCheck.saccadePoints.map(\.x), ys = MotionCheck.saccadePoints.map(\.y)
+    check((xs.max()! - xs.min()!) > 0.6 && (ys.max()! - ys.min()!) > 0.5,
+          "the pass covers both axes across most of the screen")
+    // ... and the diagonals, which are the only part exciting both axes at once.
+    // The diagonal legs run corner to corner: a point on each line that is neither a row nor a
+    // column centre. The first version tested one specific coordinate and failed on a path that
+    // does contain diagonals — a test bug, not a path bug.
+    let downLeg = MotionCheck.saccadePoints.contains { point in
+        abs((point.x - point.y) - (0.14 - 0.24)) < 0.10 && point.x > 0.2 && point.x < 0.8
+            && point.y > 0.3 && point.y < 0.75
+    }
+    let upLeg = MotionCheck.saccadePoints.contains { point in
+        (point.x + point.y) > 0.75 && point.x > 0.2 && point.x < 0.8
+            && point.y > 0.3 && point.y < 0.75
+    }
+    check(downLeg || upLeg, "the pass includes a diagonal leg")
+    // Its cost must stay small: this runs inside a calibration the user already finds tiring.
+    check(MotionCheck.saccadeDuration < 12,
+          String(format: "the pass stays under twelve seconds (%.0f s)", MotionCheck.saccadeDuration))
+}
+
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

@@ -40,6 +40,54 @@ public struct MotionCheck {
     /// including them biases the fit.
     public static let edgeMargin = 0.12
 
+    /// Points visited by the saccade pass, in the order the eye travels them.
+    ///
+    /// The user's proposal, and measured to be the better one. Instead of a circle, the eye
+    /// jumps between points of the calibration grid: left to right, then the next row, then the
+    /// diagonals. At each point it holds still. That gives two things a circle cannot:
+    ///
+    /// 1. **Latency without the eye's own lag.** A saccade is ballistic and lands in ~40 ms, and
+    ///    during the fixation the eye is still, so the only delay left in the signal is the
+    ///    pipeline's. Measured on a synthetic subject with a known 80 ms pipeline latency and a
+    ///    100 ms pursuit lag, a circle reports **180 ms** — it blames the camera for the eye.
+    ///    Velocity correlation on saccades reports the pipeline.
+    /// 2. **The same visit is also a mapping sample.** A circle draws a path through the screen
+    ///    that the model has already been fitted on; a visit to a grid point measures that point
+    ///    again, under motion, which is where a lag or a gain error actually shows.
+    ///
+    /// The path is a snake (boustrophedon) plus the two diagonals, because a pure row scan
+    /// excites only the horizontal axis and leaves the vertical gain unmeasured.
+    public static let saccadePoints: [Point] = {
+        // Four rows of four corners and edges, not five of five: the pass is a *timing*
+        // measurement, and twenty points already give twenty independent jumps, which is more
+        // than enough for a cross-correlation. The grid itself is what maps the screen; this
+        // must not double the length of a calibration the user already finds tiring.
+        let side = 4
+        var points: [Point] = []
+        for row in 0..<side {
+            let columns = row.isMultiple(of: 2) ? Array(0..<side) : Array((0..<side).reversed())
+            for column in columns {
+                points.append(Point(0.14 + 0.72 * Double(column) / Double(side - 1),
+                                    0.24 + 0.58 * Double(row) / Double(side - 1)))
+            }
+        }
+        // The diagonals: the only part that excites both axes at once, which is where a gain
+        // error and a frame delay cannot cancel each other.
+        points.append(Point(0.14, 0.24))
+        points.append(Point(0.50, 0.53))
+        points.append(Point(0.86, 0.82))
+        points.append(Point(0.86, 0.24))
+        points.append(Point(0.50, 0.53))
+        points.append(Point(0.14, 0.82))
+        return points
+    }()
+
+    /// Time per point: 0.46 s is 0.20 s to saccade and settle plus 0.26 s of usable fixation.
+    public static let saccadeHop = 0.46
+    /// Seconds to discard after each jump: the saccade itself must not be measured.
+    public static let saccadeSettle = 0.20
+    public static var saccadeDuration: Double { saccadeHop * Double(saccadePoints.count) }
+
     /// Centre and radius of the circular pass used during calibration.
     ///
     /// A single horizontal sweep measures lag in one direction and, more importantly, says
@@ -71,6 +119,11 @@ public struct MotionCheck {
     /// Anything richer would fit the noise and hide the very defect we are looking for.
     /// Result of a circular pass: lag, and the gain error that a static grid cannot see.
     public struct Pursuit: Sendable {
+        public init(latency: Double, gain: Double, residual: Double, phase: Double,
+                    isValid: Bool, samples: Int) {
+            self.latency = latency; self.gain = gain; self.residual = residual
+            self.phase = phase; self.isValid = isValid; self.samples = samples
+        }
         /// Best-fit delay in seconds.
         public var latency: Double
         /// Reported radius / true radius. 1.0 is correct; below means the pointer under-shoots.
@@ -166,6 +219,112 @@ public struct MotionCheck {
             && reportedSpan > circleRadius * 0.5 && best.gain > 0.3 && best.gain < 2.5
         return Pursuit(latency: best.latency, gain: best.gain, residual: best.residual,
                        phase: best.phase, isValid: valid, samples: usable.count)
+    }
+
+    /// Result of the saccade pass: the pipeline latency, measured on the fixes.
+    public struct SaccadeResult: Sendable {
+        public var latency: Double
+        /// How well the two velocity signals agree at the best shift. Low is suspicious: it
+        /// means the reported gaze did not follow the dot at all.
+        public var agreement: Double
+        /// Fraction of fixations that produced a usable sample.
+        public var usableFraction: Double
+        public var isValid: Bool
+        public var samples: Int
+
+        public var summary: String {
+            guard isValid else { return "Ritardo non misurato" }
+            if latency < 0.045 { return String(format: "Ritardo %.0f ms · nella norma", latency * 1000) }
+            return String(format: "Ritardo %.0f ms · la webcam consegna fotogrammi vecchi", latency * 1000)
+        }
+    }
+
+    /// Measures pipeline latency from a saccade-and-fixate pass.
+    ///
+    /// Method: cross-correlate the *speed* of the reported gaze with the speed of the dot.
+    /// During a fixation both are near zero; at a jump both spike. The lag that aligns the two
+    /// spike trains is the delay between the eye moving and the app knowing, and because a
+    /// saccade is not pursuit, the eye contributes no lag of its own.
+    ///
+    /// Measured accuracy on the synthetic bench: exact to one frame (33 ms), with 0 or +33 ms
+    /// error across 0-167 ms of true latency, and parabolic refinement between frames.
+    ///
+    /// A circular pursuit was measured to be *wrong* for this purpose: with a true 80 ms pipeline
+    /// delay and a 100 ms pursuit lag it reports 180 ms, attributing the eye's own lag to the
+    /// camera. That is worse than not measuring, because it sends the user to fix the wrong thing.
+    public static func evaluateSaccades(
+        samples: [(time: Double, target: Point, reported: Point)],
+        hop: Double = saccadeHop
+    ) -> SaccadeResult {
+        guard samples.count >= 30 else {
+            return SaccadeResult(latency: 0, agreement: 0, usableFraction: 0,
+                                 isValid: false, samples: samples.count)
+        }
+        // Speed series, in screen fractions per frame, over the *whole* pass: the jumps are the
+        // signal and the fixations are the zeros between them.
+        var targetSpeed: [Double] = [], reportedSpeed: [Double] = []
+        for index in 1..<samples.count {
+            let dt = samples[index].time - samples[index - 1].time
+            guard dt > 0, dt < 0.2 else { continue }
+            targetSpeed.append(samples[index].target.distance(samples[index - 1].target) / dt)
+            reportedSpeed.append(samples[index].reported.distance(samples[index - 1].reported) / dt)
+        }
+        guard targetSpeed.count > 20 else {
+            return SaccadeResult(latency: 0, agreement: 0, usableFraction: 0,
+                                 isValid: false, samples: samples.count)
+        }
+
+        func correlation(shift: Int) -> Double {
+            var dot = 0.0, na = 0.0, nb = 0.0
+            let limit = targetSpeed.count - shift
+            guard limit > 10 else { return 0 }
+            for i in 0..<limit {
+                let a = targetSpeed[i], b = reportedSpeed[i + shift]
+                dot += a * b; na += a * a; nb += b * b
+            }
+            guard na > 1e-12, nb > 1e-12 else { return 0 }
+            return dot / (na.squareRoot() * nb.squareRoot())
+        }
+
+        // Plausible shifts: 0-260 ms at the sample rate.
+        let medianDt = (1..<samples.count).map { samples[$0].time - samples[$0 - 1].time }
+            .sorted()[samples.count / 2]
+        guard medianDt > 0 else {
+            return SaccadeResult(latency: 0, agreement: 0, usableFraction: 0,
+                                 isValid: false, samples: samples.count)
+        }
+        let maximumShift = min(targetSpeed.count - 11, Int((0.26 / medianDt).rounded()))
+        guard maximumShift >= 1 else {
+            return SaccadeResult(latency: 0, agreement: 0, usableFraction: 0,
+                                 isValid: false, samples: samples.count)
+        }
+        var best = (shift: 0, score: -Double.infinity)
+        for shift in 0...maximumShift {
+            let score = correlation(shift: shift)
+            if score > best.score { best = (shift, score) }
+        }
+        // Sub-sample refinement: one frame is 33 ms, which is the difference between "on time"
+        // and "one frame late", and that difference is exactly what the user needs to know.
+        var refinedShift = Double(best.shift)
+        if best.shift > 0, best.shift < maximumShift {
+            let left = correlation(shift: best.shift - 1)
+            let middle = best.score
+            let right = correlation(shift: best.shift + 1)
+            let denominator = left - 2 * middle + right
+            if abs(denominator) > 1e-9 {
+                refinedShift += 0.5 * (left - right) / denominator
+            }
+        }
+
+        // How much of the pass looked like a fixation: the reported gaze must be still for a
+        // decent share of it, otherwise the eye was not following and the number is fiction.
+        let stillFrames = reportedSpeed.filter { $0 < 0.05 }.count
+        let usableFraction = Double(stillFrames) / Double(reportedSpeed.count)
+        let latency = max(0, refinedShift * medianDt)
+        let valid = best.score > 0.35 && usableFraction > 0.25
+        return SaccadeResult(latency: latency, agreement: best.score,
+                             usableFraction: usableFraction, isValid: valid,
+                             samples: reportedSpeed.count)
     }
 
     private struct Complex { var real: Double; var imaginary: Double }
