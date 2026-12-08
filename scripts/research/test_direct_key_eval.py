@@ -1,7 +1,7 @@
 """Synthetic unit tests for research-only direct classifier."""
 import unittest
 import numpy as np
-from direct_key_eval import CLASSES, fit_direct, select, TemporalGate, direct_metrics
+from direct_key_eval import CLASSES, fit_direct, fit_kernel, select, TemporalGate, direct_metrics
 
 def identity(x, geometric):
     return np.asarray(x)
@@ -42,6 +42,18 @@ class DirectTests(unittest.TestCase):
                          {"total":3,"correct":1,"wrong":1,"abstain":1,"hit_rate":1/3})
         self.assertAlmostEqual(m["feature_coverage"], 2/3)
         self.assertAlmostEqual(m["instant"]["wrong_rate"], 1/3)
+
+    def test_kernel_support_and_degenerate_fit(self):
+        x = np.repeat(np.eye(5), 3, axis=0)
+        y = [[i, 0] for i in range(5) for _ in range(3)]
+        model, counts, width = fit_kernel(x, y, False, identity, label)
+        self.assertGreater(width, 0)
+        self.assertEqual(list(counts.values()), [3]*5)
+        for i, c in enumerate(CLASSES):
+            self.assertEqual(select(model(np.eye(5)[i])), c)
+        self.assertIsNone(model(np.ones(5)*1e6))
+        self.assertIsNone(model(np.ones(5)*np.nan))
+        self.assertIsNone(fit_kernel(np.ones((15,5)), y, False, identity, label)[0])
 
 if __name__ == "__main__":
     unittest.main()
