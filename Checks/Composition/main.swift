@@ -742,7 +742,16 @@ private func checkSimulatedGaze(_ model: Model) {
         // Two hops' worth of frames: the sampling window opens only after the settle, so a
         // handful of frames can legitimately produce nothing.
         let hopFrames = Int(MotionCheck.saccadeHop * 2 * 30)
-        for _ in 0..<hopFrames { frame(model.target) }
+        // The production stimulus uses host uptime; the fixture previously passed an
+        // unrelated synthetic clock starting at 10. Every sample then fell before the
+        // stimulus start and was correctly discarded. Align the fixture, not the guard.
+        time = model.pursuitStartedAt
+        for _ in 0..<hopFrames {
+            let elapsed = time + 1.0 / 30 - model.pursuitStartedAt
+            let index = min(MotionCheck.saccadePoints.count - 1,
+                            Int(elapsed / MotionCheck.saccadeHop))
+            frame(MotionCheck.saccadePoints[index])
+        }
         precondition(model.pursuitFramesSeen > framesBefore,
                      "frames reach the moving phase (\(framesBefore) -> \(model.pursuitFramesSeen))")
         // And the phase must actually be sampling: a frame that predicts nil is counted but
