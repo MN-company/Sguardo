@@ -2061,4 +2061,24 @@ do {
           String(format: "the pass stays under twelve seconds (%.0f s)", MotionCheck.saccadeDuration))
 }
 
+// MARK: - The residual field's tolerance is relative to the model's own accuracy
+//
+// From a real log: a field improved the held-out error from 0.1503 to 0.1331 — 11% — and was
+// refused because one point worsened by 0.0126 against an absolute 0.004 limit. The limit has to
+// scale with the error being corrected, or a low-accuracy model is never allowed to improve.
+do {
+    let before = 0.1503, after = 0.1331, worst = 0.0126
+    let tolerance = max(ResidualFieldDecision.maximumRegressionFloor,
+                        before * ResidualFieldDecision.maximumRegressionShare)
+    check(tolerance > worst,
+          String(format: "an 11%% gain is not refused over a %.3f wobble (tolerance %.4f)",
+                 worst, tolerance))
+    // The floor still protects a near-perfect calibration from ruining a point.
+    let tight = max(ResidualFieldDecision.maximumRegressionFloor, 0.010 * ResidualFieldDecision.maximumRegressionShare)
+    check(tight == ResidualFieldDecision.maximumRegressionFloor,
+          "a very accurate model keeps the absolute floor")
+    check(ResidualFieldDecision.maximumRegressionFloor >= worst * 0.25,
+          "the floor is not so small that any wobble passes")
+}
+
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

@@ -195,8 +195,6 @@ do {
     }
 }
 
-print("\(checks) activity-machine checks passed; contradictory states are unrepresentable")
-
 // MARK: - Random walks: no sequence of calls can leave the app stuck
 //
 // The hand-written checks cover the transitions I thought of. A random walk covers the ones I did
@@ -326,6 +324,65 @@ do {
     // Division by zero must not produce a number.
     check(overallFraction(.grid(point: 0, total: 0)) == nil, "an empty grid has no fraction")
     check(overallFraction(nil) == nil, "no stage has no fraction")
+}
+
+// MARK: - The four questions the view must ask, and the Answer
+//
+// The audit found five blockers caused by answering "should I draw a stimulus?" and "may Escape
+// leave?" in four different places from four different flag combinations. The guided test drew
+// no target at all because the view asked `calibrating`. These checks pin one predicate each.
+
+do {
+    // A stimulus is drawn during every flow that has one, and only then.
+    check(!Activity.idle.drawsStimulus, "idle draws no stimulus")
+    check(Activity.guidedTest.drawsStimulus, "the guided test draws a stimulus")
+    check(Activity.motionCheck.drawsStimulus, "the motion check draws a stimulus")
+    check(Activity.calibrating(.grid(point: 0, total: 50)).drawsStimulus,
+          "a calibration draws a stimulus")
+
+    // Escape leaves every flow, because every flow owns the camera and none of the diagnostics
+    // draw a keyboard whose tiles could be used to leave.
+    for activity in [Activity.guidedTest, .motionCheck,
+                     .calibrating(.grid(point: 0, total: 50)),
+                     .calibrating(.moving(progress: 0.5))] {
+        check(activity.isAbortable, "Escape leaves \(activity.label)")
+    }
+    check(!Activity.idle.isAbortable, "Escape does nothing when idle")
+
+    // The repair page works while the mapping is broken; nothing else does.
+    check(MappingState.unavailable.allowsSelectionWithoutMapping,
+          "a repair page is usable without a mapping")
+    check(!MappingState.ready.allowsSelectionWithoutMapping,
+          "with a mapping, selection is governed by allowsSelection")
+}
+
+// MARK: - The drift stage cannot be half-entered
+//
+// `driftAnchor` used to be written before the machine could refuse, so a refusal left it at
+// zero for ever: the scheduled check could never offer itself again and every frame was routed
+// to a collector with no stage. The machine must be able to say "no" without side effects, which
+// is why the refusal is a return value rather than a flag the caller checks afterwards.
+
+do {
+    var machine = ActivityMachine(activity: .guidedTest, mapping: .ready)
+    check(!machine.startCalibration(), "a calibration is refused during a guided test")
+    check(machine.activity == .guidedTest, "and the refused attempt changed nothing")
+    check(machine.activity.stage == nil, "no stage was created by the refusal")
+}
+
+// MARK: - A geometry change can invalidate a calibration, never request one
+
+do {
+    var idle = ActivityMachine(mapping: .ready)
+    check(!idle.shouldRestartForGeometry(samplesCollected: true, sinceLastRestart: 60),
+          "dragging the window never starts a calibration")
+    // And dragging it mid-calibration restarts once, not in a loop.
+    var running = ActivityMachine(activity: .calibrating(.grid(point: 5, total: 50)),
+                                  mapping: .unavailable)
+    check(running.shouldRestartForGeometry(samplesCollected: true, sinceLastRestart: 60),
+          "dragging mid-calibration does restart it")
+    check(!running.shouldRestartForGeometry(samplesCollected: true, sinceLastRestart: 0.1),
+          "but not twice within a second")
 }
 
 print("\(checks) activity-machine checks passed, including 4000 random walks")

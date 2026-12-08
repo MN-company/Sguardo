@@ -61,6 +61,19 @@ extension Model {
                 DiagnosticLog.shared.warning(.decision, "guided_false_activation",
                                              ["count": guidedFalseActivations])
             }
+            // The phase must END. It had no completion path at all: it counted false touches
+            // and returned, so the guided test never reached writing, `report` was never built,
+            // and the only exit was a tile that this flow does not draw. A duration is what
+            // finishing means for a phase that measures a rate rather than a target.
+            if let start = guidedReadingStart {
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                let total = GuidedTest.Phase.reading.nominalDuration
+                calibrationProgress = min(1, elapsed / total)
+                if elapsed >= total {
+                    calibrationProgress = 0
+                    advanceGuidedPhase()
+                }
+            }
         case .writing:
             // Writing is measured by the composition, not here.
             break

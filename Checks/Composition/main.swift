@@ -615,6 +615,26 @@ private func checkSimulatedGaze(_ model: Model) {
     for _ in 0..<40 { t += 1.0 / 30; _ = contract.update("0", time: t, released: true, neutral: false) }
     precondition(contract.locked, "looking at a tile does not unlock")
 
+    // Dragging the window must never start a calibration.
+    //
+    // The audit found `beginCalibration()` sitting outside the `if calibrating` block in
+    // `handleWindowGeometryChange`, so merely moving the window began eighty seconds of
+    // calibration and dropped the mapping, with the user's text still on screen. A geometry
+    // change can only *invalidate* a calibration; it can never request one.
+    do {
+        model.preferences.pursuitPhaseEnabled = false
+        model.endActivity()
+        model.page = "root"
+        model.readiness = .ready
+        model.setMappingState(.ready)
+        let activityBefore = model.machine.activity
+        model.handleWindowGeometryChange()
+        precondition(model.machine.activity == activityBefore,
+                     "dragging the window from idle does not start a calibration (\(model.machine.activity))")
+        precondition(model.machine.mapping == .ready,
+                     "and it does not discard the mapping")
+    }
+
     // The moving phase must appear, and it must have a calibration to measure against.
     //
     // Two separate failures cost the user this: first the phase ran before the fit (so every

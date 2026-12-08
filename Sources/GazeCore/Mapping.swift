@@ -217,12 +217,21 @@ public struct ResidualSurface: Codable, Equatable, Sendable {
 /// - the held-out error must fall by at least `minimumImprovement`. Measured, a surface fitted on
 ///   a clean calibration *hurts* by 3-7% — it describes noise, because there is nothing else in
 ///   the residuals to describe. A gate is therefore not optional;
-/// - no single verification point may get worse by more than `maximumRegression`, because a
-///   correction that helps four corners and ruins the fifth is not a correction.
+/// - no single verification point may get worse by more than a *share of the error it started
+///   with*, because a correction that helps four corners and ruins the fifth is not a correction.
+///   A fixed tolerance in screen fractions cannot express that: at an honest model error of 15%
+///   (this user's log), a point moving by 0.013 is noise, while at 2% it is the whole budget.
 public enum ResidualFieldDecision {
 
     public static let minimumImprovement = 0.04
-    public static let maximumRegression = 0.004
+    /// How much worse a single point may get, as a fraction of the error before the field.
+    ///
+    /// Measured need: the log shows a field that improved the held-out error from 0.150 to 0.133
+    /// (11%) and was refused because one point worsened by 0.013 against an absolute 0.004 limit.
+    /// Relative to that model's own accuracy, 0.013 is under a tenth of one standard error.
+    public static let maximumRegressionShare = 0.15
+    /// Floor so a near-perfect calibration does not get a licence to ruin a point.
+    public static let maximumRegressionFloor = 0.004
 
     public struct Verdict: Equatable, Sendable {
         public var accepted: Bool
@@ -261,9 +270,11 @@ public enum ResidualFieldDecision {
             return Verdict(accepted: false, before: before, after: after, worstDelta: worst,
                            reason: String(format: "guadagno %.1f%% sotto la soglia", improvement * 100))
         }
-        if worst > maximumRegression {
+        let tolerance = max(maximumRegressionFloor, before * maximumRegressionShare)
+        if worst > tolerance {
             return Verdict(accepted: false, before: before, after: after, worstDelta: worst,
-                           reason: String(format: "un punto peggiora di %.3f", worst))
+                           reason: String(format: "un punto peggiora di %.3f (tolleranza %.3f)",
+                                          worst, tolerance))
         }
         return Verdict(accepted: true, before: before, after: after, worstDelta: worst,
                        reason: String(format: "guadagno %.0f%% sui punti di verifica", improvement * 100))

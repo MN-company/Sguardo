@@ -37,9 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // disabled menu item is unreachable with the gaze.
                     keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                         if event.keyCode == 53 {                      // Escape
-                            Task { @MainActor in
-                                if model.calibrating { model.abortCalibration() }
-                            }
+                            Task { @MainActor in model.abortCurrentFlow() }
                             return nil
                         }
                         // Space pauses a calibration and resumes it. Holding fifty fixations in
@@ -50,11 +48,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         // every ~100 ms, and each one used to toggle: the log shows pause and
                         // resume alternating ten times a second, which reads as "the app froze
                         // when I pressed Space". One press, one toggle.
-                        if event.keyCode == 49, model.calibrating, !event.isARepeat {
+                        if event.keyCode == 49, model.machine.activity.isAbortable, !event.isARepeat {
                             Task { @MainActor in model.toggleCalibrationPause() }
                             return nil
                         }
-                        if event.keyCode == 49, model.calibrating { return nil }
+                        if event.keyCode == 49, model.machine.activity.isAbortable { return nil }
                         let isLessThan = event.characters == "<"
                             || event.charactersIgnoringModifiers == "<"
                             || (event.keyCode == 10 && !event.modifierFlags.contains(.shift))
@@ -166,12 +164,9 @@ struct Board: View {
         }
     }
 
-    /// Board background. White while calibrating when the option is on, dark otherwise.
+    /// White while calibrating, when the option is on. One place, read by the text colour too.
     private var boardBackground: Color {
-        if model.calibrating && model.calibrationUsesWhiteBackground {
-            return Color(white: 0.97)
-        }
-        return Color(red: 0.035, green: 0.06, blue: 0.09)
+        model.usesWhiteBoard ? Color(white: 0.97) : Color(red: 0.035, green: 0.06, blue: 0.09)
     }
 
     var body: some View {
@@ -190,13 +185,17 @@ struct Board: View {
                 // setting and defaults to white because the illumination gain is certain while
                 // the pupil loss depends on the person.
                 boardBackground
-                if model.calibrating {
-                    calibrationLayer(in: geo.size)
+                // One predicate decides what the board shows. It used to be `calibrating`,
+                // which was false during the guided test and the motion check — so those flows
+                // drew the keyboard and their target dot was never rendered. The app then said
+                // "look at each point" with nothing to look at.
+                if model.machine.activity.drawsStimulus {
+                    CalibrationOverlay(model: model, size: geo.size)
                 } else {
                     keyboardLayer(in: geo.size)
                 }
             }
-            .foregroundStyle(model.calibrating && model.calibrationUsesWhiteBackground ? Color.black : Color.white)
+            .foregroundStyle(model.usesWhiteBoard ? Color.black : Color.white)
             .clipped()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

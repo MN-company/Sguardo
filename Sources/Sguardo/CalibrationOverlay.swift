@@ -20,9 +20,24 @@ struct CalibrationOverlay: View {
     @ObservedObject var model: Model
     let size: CGSize
 
+    /// Where the stimulus is, in screen fractions.
+    ///
+    /// The guided test and the motion check keep their own target variables, and the calibration
+    /// keeps `target`. Reading all three here is what lets one overlay serve every flow that
+    /// draws a stimulus — with a single predicate deciding *whether* to draw, instead of each
+    /// flow having its own branch that can be deleted by mistake (which is what happened).
+    private var stimulus: Point {
+        switch model.machine.activity {
+        case .guidedTest: return model.guidedTarget
+        case .motionCheck: return model.target
+        case .calibrating: return model.target
+        case .idle: return model.target
+        }
+    }
+
     /// The target lives at a screen fraction; these are its pixel coordinates.
     private var targetPoint: CGPoint {
-        CGPoint(x: size.width * model.target.x, y: size.height * model.target.y)
+        CGPoint(x: size.width * stimulus.x, y: size.height * stimulus.y)
     }
 
     private var onWhite: Bool { model.calibrationUsesWhiteBackground }
@@ -69,11 +84,16 @@ struct CalibrationOverlay: View {
 
             // Progress: the arc that fills while samples are collected. This is the only
             // continuous feedback during a fixation, and it is *at* the fixation.
-            Circle()
-                .trim(from: 0, to: max(0.001, model.calibrationProgress))
-                .stroke(accent, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .frame(width: 64, height: 64)
+            //
+            // Only during a calibration: the guided test and the motion check have no fixation
+            // progress, and an arc that never fills would look like a stall.
+            if model.machine.activity.isCalibration {
+                Circle()
+                    .trim(from: 0, to: max(0.001, model.calibrationProgress))
+                    .stroke(accent, style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 64, height: 64)
+            }
 
             // The dot itself: a small solid centre is the most precise thing the eye can aim at.
             Circle()
@@ -128,6 +148,11 @@ struct CalibrationOverlay: View {
 
     private var phaseTitle: String {
         if model.calibrationPaused { return "In pausa" }
+        switch model.machine.activity {
+        case .guidedTest: return "Prova guidata · segui il punto"
+        case .motionCheck: return "Verifica movimento · segui il punto"
+        default: break
+        }
         switch model.calibrationStage {
         case .grid(let point, let total):
             return "Guarda il punto · \(point + 1) di \(total)"
@@ -144,6 +169,12 @@ struct CalibrationOverlay: View {
 
     private var phaseDetail: String? {
         if model.calibrationPaused { return "Spazio per riprendere · Esc per annullare" }
+        switch model.machine.activity {
+        case .guidedTest, .motionCheck:
+            return "Esc per uscire"
+        default:
+            break
+        }
         switch model.calibrationStage {
         case .moving:
             return "Lascia che l'occhio salti: il punto si ferma apposta."

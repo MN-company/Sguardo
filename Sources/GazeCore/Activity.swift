@@ -59,6 +59,29 @@ public enum Activity: Equatable, Sendable {
         return false
     }
 
+    /// True when the board must draw a target the user follows.
+    ///
+    /// One predicate, because there were four. The view asked `calibrating`, the guided test
+    /// asked `guidedActive`, the motion check asked `motionActive`, and Escape asked something
+    /// else again. When the calibration overlay was rewritten to be gated on `calibrating` alone,
+    /// the guided test and the motion check silently lost their target: the app said "look at
+    /// each point" with nothing on screen. The audit found it; the composition checks could not,
+    /// because they drive the model and never the view.
+    public var drawsStimulus: Bool {
+        switch self {
+        case .idle: return false
+        case .guidedTest, .motionCheck: return true
+        case .calibrating: return true
+        }
+    }
+
+    /// True when Escape should leave the flow.
+    ///
+    /// Not "the flow is a calibration": Escape during a guided test or the motion check used to
+    /// do nothing at all, leaving the user in a flow whose only exit was a tile they could not
+    /// reach because no keys were drawn.
+    public var isAbortable: Bool { ownsKeyboard }
+
     public var stage: CalibrationStage? {
         if case .calibrating(let stage) = self { return stage }
         return nil
@@ -121,6 +144,14 @@ public enum MappingState: Equatable, Sendable {
     case ready
 
     public var allowsSelection: Bool { self == .ready }
+
+    /// True when a key may fire *without* a usable mapping.
+    ///
+    /// The calibration page exists precisely for "the mapping is not usable": it offers
+    /// Verifica rapida, Ricalibra, Regolazioni. Gating selection on a ready mapping made that
+    /// page a dead end — the tiles highlighted and never fired, so the only way to re-calibrate
+    /// was the Terminal. A repair page must work when the thing it repairs is broken.
+    public var allowsSelectionWithoutMapping: Bool { self != .ready }
 }
 
 /// A calibration that the user asked to pause.

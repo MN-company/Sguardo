@@ -22,6 +22,7 @@ extension Model {
         driftAnchor = nil
         recheckingSavedCalibration = false
         driftAttempts = 0
+        fitAttempts = 0
         cancelPursuitPhase()
         pursuitGainFactor = 1
         pursuitNote = ""
@@ -146,6 +147,11 @@ extension Model {
         }
     }
 
+    /// Index of the largest residual; separated so the condition above reads as prose.
+    private func worstIndex(in residuals: [Double]) -> Int {
+        residuals.indices.max(by: { residuals[$0] < residuals[$1] }) ?? 0
+    }
+
     /// Drops whatever was collected for the stage in progress and restarts it.
     private func restartCurrentPoint() {
         stageStart = nil
@@ -185,19 +191,34 @@ extension Model {
             status = "La verifica rapida richiede la webcam."
             return
         }
+        // Ask the machine *first*, and only then write any state.
+        //
+        // The order was the bug: `driftAnchor = 0` and `recheckingSavedCalibration` were set
+        // before the machine could refuse, so a refusal (a guided test running, the settings
+        // window) left `driftAnchor` at 0 for ever. The scheduled check then could never offer
+        // itself again — `driftAnchor == nil` was permanently false — and every frame was routed
+        // to `collectDrift` against a stage that did not exist. Silent, and permanent.
+        if !calibrating {
+            guard beginActivityCalibration() else {
+                DiagnosticLog.shared.info(.calibration, "drift_refused", [
+                    "current": machine.activity.label
+                ])
+                return
+            }
+            setMappingState(savedMappingStateForDrift())
+        }
+        guard enterCalibrationStage(.drift(anchor: 0, total: DriftCheck.targets.count)) else {
+            DiagnosticLog.shared.info(.calibration, "drift_stage_refused", [
+                "current": machine.activity.label
+            ])
+            if !checkingSavedCalibration { endCalibrationActivity(savedMappingAvailable: true) }
+            return
+        }
         resetTracking()
         recheckingSavedCalibration = checkingSavedCalibration
         driftAnchor = 0
         firstAnchorSamples.removeAll()
         driftAnchors.removeAll()
-        // The drift check is a calibration stage. If a calibration is not running, start one
-        // first: the machine refuses a stage change outside a calibration, which is what keeps
-        // "drift" from being representable on its own.
-        if !calibrating {
-            guard beginActivityCalibration() else { return }
-            setMappingState(savedMappingStateForDrift())
-        }
-        guard enterCalibrationStage(.drift(anchor: 0, total: DriftCheck.targets.count)) else { return }
         driftAttempts += 1
         driftFramesSeen = 0
         driftRejections.removeAll()
@@ -407,9 +428,20 @@ extension Model {
         stageStart = nil
         if retryingValidation || retryingFit {
             // The repetition replaced a point in place; the sequence is complete again.
-            retriedFitPoint = nil
-            if !validation, refitCalibration() { return }
-            if validation, proceedToValidationEnd(mean.count, lastTime: o.time) { return }
+            //
+            // `retriedFitPoint` is cleared *after* the refit, not before. Clearing it first made
+            // the guard `retriedFitPoint == nil` true again inside `refitCalibration`, so a new
+            // "worst point" was chosen and the whole retry started over — the log shows four to
+            // five refits with `retry=nil` in a row, which the user experiences as a calibration
+            // that never ends.
+            if !validation {
+                let movedOn = refitCalibration()
+                retriedFitPoint = nil
+                if movedOn { return }
+            } else {
+                retriedFitPoint = nil
+                if proceedToValidationEnd(mean.count, lastTime: o.time) { return }
+            }
         }
         if index < targets.count {
             index += 1
@@ -440,6 +472,26 @@ extension Model {
     /// Returns true when the flow moved on (to validation, or to a single point retry).
     @discardableResult
     func refitCalibration(runPursuitAfterFit: Bool = false) -> Bool {
+        // A hard ceiling on fits per calibration.
+        //
+        // The log showed five `unstable_points_dropped` lines in twenty seconds: `refitCalibration`
+        // was running over and over, each time dropping a point, dropping another, and never
+        // reaching the verification. Whatever produced that loop (the outlier retry, a re-entrant
+        // call, a duplicated path), a calibration that needs more than three fits is not
+        // converging — and the honest response is to say so and start over, not to keep fitting.
+        // Five, not three: a normal calibration fits twice (once when the grid completes, once
+        // after the moving phase), and one outlier retry makes three. The bug being guarded
+        // against ran *five* fits in twenty seconds and would have kept going.
+        fitAttempts += 1
+        if fitAttempts > 5 {
+            DiagnosticLog.shared.error(.calibration, "fit_attempts_exceeded", [
+                "attempts": fitAttempts, "rows": rows.count
+            ])
+            status = "La calibrazione non converge: la rifaccio da capo."
+            endCalibrationActivity(savedMappingAvailable: false)
+            scheduleRetry(after: 3, reason: "fit non convergente")
+            return true
+        }
         let penalties = FeatureLayout.penalties()
         // Points collected while the user was moving are not fixations, and letting the fit see
         // them is what produced an 8x mapping. Measured: with a third of the points contaminated,
@@ -551,9 +603,25 @@ extension Model {
         guard residuals.count == rows.count else { return false }
         let sortedResiduals = residuals.sorted()
         let median = sortedResiduals[sortedResiduals.count / 2]
+        // Ask for a repeated point only when one is *exceptional among the others*, and only
+        // while the session has not already tried.
+        //
+        // The old test was `residual > max(0.08, median * 3.5)`. With a model whose honest error
+        // is 14% (this session's log: rmse 0.1395), 0.08 is below every residual, so "the worst
+        // point" always exists and the retry fired on every refit — five times in a row in the
+        // log, each time naming a different point, which the user experiences as the calibration
+        // never ending. A constant threshold cannot work when the model's own accuracy varies by
+        // an order of magnitude between users.
+        //
+        // So: relative to the median, and bounded below by a floor only when the model is already
+        // accurate. A point must be several times worse than the typical point to be worth
+        // repeating, whatever the absolute scale.
+        let isExceptional = residuals[worstIndex(in: residuals)] > median * 3.5
+            && median < 0.08
         if retriedFitPoint == nil,
            let worst = residuals.indices.max(by: { residuals[$0] < residuals[$1] }),
-           residuals[worst] > max(0.08, median * 3.5) {
+           isExceptional,
+           residuals[worst] > median * 3.0 {
             retriedFitPoint = worst
             stats.log("calibration_outlier_retry", [
                 "index": worst,

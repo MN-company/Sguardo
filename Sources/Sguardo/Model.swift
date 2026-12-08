@@ -68,6 +68,14 @@ struct Tile: Identifiable {
         if case .guidedTest = machine.activity { return true }
         return false
     }
+    /// Pages that exist to repair a broken mapping, and must therefore work without one.
+    var isRepairPage: Bool { page == "calibration" || page == "preferences" }
+
+    /// True when the board is white: only during a calibration, and only if the setting says so.
+    /// One predicate, because the background and the text colour were computed separately and a
+    /// disagreement makes the text invisible.
+    var usesWhiteBoard: Bool { calibrating && calibrationUsesWhiteBackground }
+
     /// The stage of the calibration in progress, for the status line.
     var calibrationStage: Activity.CalibrationStage? { machine.activity.stage }
     /// May the keyboard fire a key? One question, one place.
@@ -361,6 +369,12 @@ struct Tile: Identifiable {
     /// When a calibration was last restarted because the window geometry changed. See
     /// `handleWindowGeometryChange`: the white panel makes every calibration a geometry change.
     var lastCalibrationRestart = 0.0
+    /// Fits performed in the current calibration. Bounded so a non-converging fit cannot loop:
+    /// the log showed five fits in twenty seconds, each dropping one point, never reaching the
+    /// verification. See `refitCalibration`.
+    var fitAttempts = 0
+    /// Throttles the "waiting for a retry" notice, so it does not churn the status line.
+    var lastRetryNotice = 0.0
     /// Frames that arrived while a drift anchor was being collected. Distinguishes "the camera
     /// saw nothing" from "the eye was not settled enough": with no face this stays at zero and
     /// the failure is a camera or posture problem, not a measurement one.
@@ -483,7 +497,11 @@ struct Tile: Identifiable {
                 guard let self else { return }
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - self.lastSample > 0.3 { self.handleTrackingGap(now: now) }
-                self.checkCompactVerificationDeadline(now: now)
+                // A paused calibration must not be ended by a timer. The receive path already
+                // returns early on pause "so nothing completes while the user is not looking",
+                // but this deadline lives on a Timer and fired through the pause, ending the
+                // calibration during a break.
+                if !self.calibrationPaused { self.checkCompactVerificationDeadline(now: now) }
                 self.offerDriftAnchorIfDue(now: now)
                 self.refreshDiagnostics(now: now)
             }
@@ -511,14 +529,23 @@ struct Tile: Identifiable {
             // collecting samples tied to the old window geometry — caught by the composition
             // check, not by a session.
             endCalibrationActivity(savedMappingAvailable: false)
+            // Restart only because a calibration was already running. The call that follows used
+            // to sit *outside* this block, so merely dragging the window started a full eighty
+            // seconds of calibration and discarded the mapping — with the user's text still on
+            // screen, mid-sentence. A geometry change can only invalidate a calibration; it can
+            // never ask for one.
+            beginCalibration()
         }
-        beginCalibration()
     }
 
     func setForeground(_ active: Bool) {
         guard active != foreground else { return }
         DiagnosticLog.shared.info(.session, "foreground", ["active": active, "paused": isPaused])
         foreground = active
+        // The machine keeps its own copy for `allowsSelection` and `consumesFrames`. It was never
+        // updated, so those two always believed the app was frontmost: wiring selection to the
+        // machine would have fired keys while the user was in another app.
+        machine.setForeground(active)
         resetTracking()
         // Coming back to the app must not leave a dead "Riprendi" tile behind: the gaze
         // cannot reach it while the app is not frontmost, so returning is the resume.
@@ -645,11 +672,33 @@ struct Tile: Identifiable {
 
     /// True only when a mapping exists and has been verified for the current geometry.
     /// Read by `receive` before any activation.
-    var isReady: Bool { readiness == .ready }
+    var isReady: Bool { machine.mapping.allowsSelection }
+
+    /// The machine's view of the mapping, kept as one read so `readiness` cannot be the one
+    /// that is consulted by mistake.
+    var mapping: MappingState { machine.mapping }
 
     /// Leaves calibration and returns to a usable keyboard. A saved profile is only *offered*
     /// for verification, never adopted silently: selecting on an unverified mapping is
     /// guesswork and it is exactly the state the audit called out.
+    /// Leaves whatever flow is running.
+    ///
+    /// One escape hatch for every flow, because Escape used to mean "abort a calibration" only:
+    /// during a guided test or the motion check it did nothing at all, and those flows draw no
+    /// keyboard, so the only exit was a tile that was not on screen. The user was trapped.
+    func abortCurrentFlow() {
+        switch machine.activity {
+        case .idle:
+            return
+        case .calibrating:
+            abortCalibration()
+        case .guidedTest:
+            cancelGuidedTest()
+        case .motionCheck:
+            cancelMotionCheck()
+        }
+    }
+
     func abortCalibration() {
         calibrationRetry?.cancel()
         calibrationRetry = nil
@@ -1015,7 +1064,16 @@ struct Tile: Identifiable {
         }
         if calibrating && driftAnchor == nil {
             result = .accepted
-            if calibrationRetry == nil { collect(o) }
+            // A pending retry means the calibration is about to be restarted; collecting into
+            // it is pointless. The first version *silently* discarded every sample, so the grid
+            // sat at point 1 with a live-looking progress bar — the user could not tell that
+            // nothing was being recorded.
+            if calibrationRetry == nil {
+                collect(o)
+            } else if collected.isEmpty, stageStart == nil, now - lastRetryNotice > 3 {
+                lastRetryNotice = now
+                status = "Pausa prima di ripartire: la calibrazione ricomincia tra poco."
+            }
             return
         }
         guard let predicted = calibration.predict(o.features) else { return }
@@ -1175,7 +1233,10 @@ struct Tile: Identifiable {
         // block never outlives the pause it protects because `parked` is pure geometry.
         let resendBlocked = parked
         let highlighted = rawInside && agrees && geometryAgrees && enabled && !resendBlocked
-        let accepted = isReady && highlighted && settled && candidateMass > 0.38 && margin > 0.10
+        // A repair page must be usable while the mapping is broken: that is why the user is
+        // looking at it. Everywhere else, selection needs a verified mapping.
+        let selectionAllowed = isReady || (mapping.allowsSelectionWithoutMapping && isRepairPage)
+        let accepted = selectionAllowed && highlighted && settled && candidateMass > 0.38 && margin > 0.10
         hover = highlighted ? tileID : nil
         lastEvidence = masses
         // A blocked tile is not merely "not accepted": any dwell already in progress on it
