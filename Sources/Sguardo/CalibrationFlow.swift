@@ -340,11 +340,14 @@ extension Model {
             }
         }
         if !validation {
-            // The lattice is complete. Before fitting, measure the one error the lattice cannot
-            // see: lag and gain while the eyes move. The fit then happens with the correction
-            // in place, so the independent verification tests the mapping the user will get.
-            if preferences.pursuitPhaseEnabled, beginPursuitPhase() { return }
-            guard refitCalibration() else { return }
+            // Fit *first*, then measure the movement.
+            //
+            // The other order cost the user a calibration: the moving phase asked for
+            // `calibration.predict` on every frame, and before the fit there is no calibration,
+            // so every frame returned nil and the phase timed out with `frames_seen: 0` — the
+            // dot moved (it is on a clock) and nothing was measured. The fit does not depend on
+            // the movement measurement; the movement measurement depends on the fit.
+            guard refitCalibration(runPursuitAfterFit: true) else { return }
             return
         }
         _ = proceedToValidationEnd(mean.count, lastTime: o.time)
@@ -353,7 +356,7 @@ extension Model {
     /// Fits the calibration, retrying a single grossly inconsistent fixation once.
     /// Returns true when the flow moved on (to validation, or to a single point retry).
     @discardableResult
-    func refitCalibration() -> Bool {
+    func refitCalibration(runPursuitAfterFit: Bool = false) -> Bool {
         let penalties = FeatureLayout.penalties()
         // Points collected while the user was moving are not fixations, and letting the fit see
         // them is what produced an 8x mapping. Measured: with a third of the points contaminated,
@@ -403,7 +406,12 @@ extension Model {
         // eye penalty made it worse (6.1x at 0.2 against 3.3x at 0.01). The fit is not
         // over-regularised or under-regularised — it is being asked to explain points that were
         // not fixations. The honest response is to drop them and calibrate again.
-        let probe = (0..<FeatureLayout.count).map { index in
+        // The probe must match the model's own width. A model fitted with constant columns
+        // removed has fewer coefficients than the feature contract, and measuring amplification
+        // on the full vector then reads columns the model does not use — a guaranteed false
+        // positive that would refuse every calibration from a camera that reports no pose.
+        let width = calibration.wx.count
+        let probe = (0..<width).map { index in
             rows.map { $0.0[index] }.reduce(0, +) / Double(rows.count)
         }
         let amplification = CalibrationStability.amplification(of: calibration, around: probe)
@@ -503,12 +511,19 @@ extension Model {
             beginCalibration()
             return true
         }
+        // The calibration exists now. Measure the movement against it, then verify.
+        if runPursuitAfterFit, preferences.pursuitPhaseEnabled, beginPursuitPhase() { return true }
+        beginVerificationStage()
+        return true
+    }
+
+    /// Starts the independent verification, which is the last thing a calibration does.
+    func beginVerificationStage() {
         validation = true
         index = 0
         targets = CalibrationQuality.targets
         target = targets[0]
-        calibrationMessage = "Verifica indipendente 1/5 • guarda il punto"
-        return true
+        calibrationMessage = "Verifica indipendente 1/\(targets.count) • guarda il punto"
     }
 
     /// Completes the validation stage once every verification point has been seen.

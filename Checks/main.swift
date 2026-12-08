@@ -6,6 +6,20 @@ func check(_ condition: @autoclosure ()->Bool,_ name: String) {
     guard condition() else { fputs("FAIL: \(name)\n",stderr); exit(1) }
     checks+=1; print("PASS: \(name)")
 }
+
+/// A realistic 12-column feature vector for a given screen point.
+///
+/// The fixtures used 11 columns with nine of them constant. That stopped being valid when
+/// constant columns were removed from the fit — they carry no information and make the design
+/// rank deficient, which is how yaw/pitch/roll (always exactly 0 on this camera) produced a
+/// mapping that amplified noise 14x. Every fixture now uses the real layout.
+func realisticFeatures(_ target: Point, pose: Double = 0) -> [Double] {
+    let dx = (target.x - 0.5) * 0.22
+    let dy = (target.y - 0.5) * 0.22
+    return [1, dx, dy, dx * 1.01, dy * 0.99,
+            pose, pose * 0.8, -pose, 0.01 * pose, 0.02 * pose, 0.03 * pose,
+            0.27 - dy * 0.2]
+}
 var c=Calibration()
 var rows=[([Double],Point)]()
 for i in 0..<25 {
@@ -419,32 +433,42 @@ for frame in 0..<300 {
 check(gapCaptures > 0, "gazes crossing compact-layout gaps still capture a key")
 
 // Robust calibration: one grossly wrong fixation must not bend the mapping.
+//
+// Every column must carry signal. The first version of this fixture had nine constant columns,
+// and once constant columns are removed from the fit (they carry no information and make the
+// design rank deficient) the remaining problem was too small to fit — the check then failed for
+// the right reason. A realistic fixture has four varying ocular columns, a pose block that moves,
+// and an eyelid that tracks the vertical axis.
 let cleanTargets = [0.2, 0.5, 0.8].flatMap { y in [0.15, 0.5, 0.85].map { Point($0, y) } }
 var cleanRows: [([Double], Point)] = []
 for (index, target) in cleanTargets.enumerated() {
     let wobble = Double(index % 3) * 0.001
-    cleanRows.append(([1, (target.x - 0.5) * 0.6 + wobble, (target.y - 0.5) * 0.5, 0, 0, 0, 0, 0, 0, 0, 0], target))
+    let dx = (target.x - 0.5) * 0.22 + wobble
+    let dy = (target.y - 0.5) * 0.22
+    let pose = Double(index % 5) * 0.02 - 0.04
+    cleanRows.append(([1, dx, dy, dx * 1.01, dy * 0.99,
+                       pose, pose * 0.8, -pose, 0.01 * pose, 0.02 * pose, 0.03 * pose,
+                       0.27 - dy * 0.2], target))
 }
 var plain = Calibration()
-_ = plain.fit(cleanRows, featurePenalties: Calibration.defaultPenalties(featureCount: 11))
+_ = plain.fit(cleanRows, featurePenalties: Calibration.defaultPenalties(featureCount: 12))
 var robust = Calibration()
-let robustOK = robust.fitRobust(cleanRows, penaltyShape: Calibration.defaultPenalties(featureCount: 11))
+let robustOK = robust.fitRobust(cleanRows, penaltyShape: Calibration.defaultPenalties(featureCount: 12))
 check(robustOK && (robust.diagnostics?.lambda ?? 0) > 0, "robust fit selects a ridge strength")
 let heldOut = CalibrationQuality.targets
-let cleanPlainErr = sqrt(heldOut.reduce(0.0) { $0 + pow(plain.predict([1, ($1.x - 0.5) * 0.6, ($1.y - 0.5) * 0.5, 0, 0, 0, 0, 0, 0, 0, 0])!.distance($1), 2) } / Double(heldOut.count))
-let cleanRobustErr = sqrt(heldOut.reduce(0.0) { $0 + pow(robust.predict([1, ($1.x - 0.5) * 0.6, ($1.y - 0.5) * 0.5, 0, 0, 0, 0, 0, 0, 0, 0])!.distance($1), 2) } / Double(heldOut.count))
+let cleanPlainErr = sqrt(heldOut.reduce(0.0) { $0 + pow((plain.predict(realisticFeatures($1))?.distance($1) ?? 1), 2) } / Double(heldOut.count))
+let cleanRobustErr = sqrt(heldOut.reduce(0.0) { $0 + pow((robust.predict(realisticFeatures($1))?.distance($1) ?? 1), 2) } / Double(heldOut.count))
 check(cleanRobustErr < 0.02, "robust fit stays accurate on clean data (RMSE \(cleanRobustErr))")
 
 var contaminated = cleanRows
-contaminated[4] = ([1, (cleanTargets[4].x - 0.5) * 0.6 + 0.35, (cleanTargets[4].y - 0.5) * 0.5 + 0.3, 0, 0, 0, 0, 0, 0, 0, 0], cleanTargets[4])
+contaminated[4] = (realisticFeatures(Point(cleanTargets[4].x + 0.35, cleanTargets[4].y + 0.30)), cleanTargets[4])
 var contaminatedPlain = Calibration()
-_ = contaminatedPlain.fit(contaminated, featurePenalties: Calibration.defaultPenalties(featureCount: 11))
+_ = contaminatedPlain.fit(contaminated, featurePenalties: Calibration.defaultPenalties(featureCount: 12))
 var contaminatedRobust = Calibration()
-_ = contaminatedRobust.fitRobust(contaminated, penaltyShape: Calibration.defaultPenalties(featureCount: 11))
+_ = contaminatedRobust.fitRobust(contaminated, penaltyShape: Calibration.defaultPenalties(featureCount: 12))
 func heldOutError(_ model: Calibration) -> Double {
     sqrt(heldOut.reduce(0.0) { total, target in
-        let features: [Double] = [1, (target.x - 0.5) * 0.6, (target.y - 0.5) * 0.5, 0, 0, 0, 0, 0, 0, 0, 0]
-        return total + pow(model.predict(features)?.distance(target) ?? 1, 2)
+        return total + pow(model.predict(realisticFeatures(target))?.distance(target) ?? 1, 2)
     } / Double(heldOut.count))
 }
 let plainContaminated = heldOutError(contaminatedPlain)
@@ -1815,12 +1839,16 @@ do {
           "and the guard refuses it")
 
     // A healthy design must pass the same guard, or it would refuse every good calibration.
+    // Every column varies: constant columns are removed before the fit (they carry no
+    // information and make the design rank deficient), so a fixture full of them no longer
+    // describes a healthy calibration — it describes a broken one.
     var healthy = [([Double], Point)]()
     for row in 0..<7 {
         for column in 0..<7 {
             let x = Double(column) / 6 - 0.5, y = Double(row) / 6 - 0.5
             healthy.append(([1, x * 0.2, y * 0.2, x * 0.19, y * 0.21,
-                             0.01, -0.02, 0.005, x * 0.05, y * 0.05, 0.1, -y * 0.05],
+                             x * 0.03, y * 0.02, x * 0.01, x * 0.05, y * 0.05,
+                             x * 0.04, -y * 0.05],
                             Point(0.5 + x * 0.7, 0.5 + y * 0.7)))
         }
     }

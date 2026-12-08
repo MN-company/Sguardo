@@ -118,8 +118,12 @@ extension Model {
             "frames_seen": frames
         ])
         pursuitResult = result
-        pursuitSamples.removeAll(keepingCapacity: true)
+        // Measure the gain *before* clearing the samples. The first version cleared them first
+        // and then estimated from an empty array, so the gain was always exactly 1 — a correction
+        // that could never fire. Caught by reading the order, not by a test, which is why the
+        // test below asserts on a pass with a known under-shoot.
         let measuredGain = saccadeGainEstimate()
+        pursuitSamples.removeAll(keepingCapacity: true)
         stats.log("calibration_saccade", [
             "valid": result.isValid,
             "latency_ms": Int((result.latency * 1000).rounded()),
@@ -127,8 +131,10 @@ extension Model {
             "agreement": round(result.agreement * 10000) / 10000
         ])
         applySaccadeCorrection(result)
-        // The grid is complete: fit, then continue to the independent verification as before.
-        _ = refitCalibration()
+        // The fit already ran before this pass, so continue straight to the independent
+        // verification. Calling `refitCalibration` again would refit *after* the gain correction
+        // and then try to start the pass a second time.
+        beginVerificationStage()
     }
 
     /// Turns the measured latency and gain into something that acts.
@@ -182,7 +188,7 @@ extension Model {
         pursuitSamples.removeAll(keepingCapacity: true)
         pursuitStart = nil
         calibrationProgress = 0
-        _ = refitCalibration()
+        beginVerificationStage()
     }
 
     /// Gain from the saccade pass: how far the reported gaze travelled versus how far the dot did.

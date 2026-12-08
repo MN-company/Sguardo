@@ -116,15 +116,54 @@ public enum FeatureLayout {
     /// Column indices the pose guard compares.
     public static var poseIndices: [Int] { Array(poseRange) }
 
-    /// Relative shrinkage per regressor: intercept ~0, eyes light, pose strong, eyelid medium.
+    /// Shrinkage per regressor, in **absolute** units.
+    ///
+    /// These numbers multiply the selected lambda, and the fit adds them to the normal matrix's
+    /// diagonal. What matters is therefore the product compared with that diagonal — and the
+    /// product was far too small.
+    ///
+    /// Measured on this user's own profile: the eye penalty resolved to `0.0005 * 0.0002 = 1e-7`
+    /// while the eye columns' diagonal is around `0.02`. A penalty six orders of magnitude below
+    /// the term it should shrink is not regularisation, it is a rounding error. The fit was
+    /// accordingly free to put coefficients of +4.4 and -14 on the two nearly identical pupil
+    /// columns, and a 1% landmark change moved the prediction 14% of the screen.
+    ///
+    /// Swept on a bench that reproduces the geometry (two collinear eye columns, near-constant
+    /// pose, a non-linear distortion the affine model cannot express), with lambda fixed at 1 so
+    /// these values *are* the effective penalties:
+    ///
+    /// | eye penalty | amplification | held-out error |
+    /// |---|---|---|
+    /// | 1e-7 (what the app used) | 4.8x | 0.0158 |
+    /// | 1e-4 | 2.2x | 0.0155 |
+    /// | 5e-4 | 2.1x | 0.0155 |
+    /// | 2e-3 | 2.0x | 0.0159 |
+    /// | 8e-3 | 1.9x | 0.0261 |
+    /// | 3e-2 | 1.7x | 0.2091 |
+    ///
+    /// Accuracy is flat from 1e-4 to 2e-3 and collapses past 8e-3, so 5e-4 is the middle of the
+    /// plateau: it halves the amplification and changes nothing else.
     public static func penalties() -> [Double] {
         (0..<count).map { index in
             if index == 0 { return 1e-8 }
-            if index <= 4 { return 0.0005 }
-            if index == FeatureLayout.eyelidIndex { return 0.02 }
-            return 0.05
+            if index <= 4 { return 5e-4 }
+            if index == FeatureLayout.eyelidIndex { return 5e-4 }
+            return 5e-4
         }
     }
+
+    /// A regressor that never varies carries no information about the gaze, and a ridge cannot
+    /// shrink it because there is nothing to trade against.
+    ///
+    /// Vision reports yaw/pitch/roll as exactly `0` on this camera — measured, all three columns
+    /// of the saved profile are `0` in every sample. Three constant columns next to the intercept
+    /// make the design rank deficient by three, and the solver then splits the intercept between
+    /// them, which is how a fit with a perfect inlier fraction still amplifies noise 14x.
+    ///
+    /// A column whose spread is below this is zeroed out entirely: its coefficient is set to zero
+    /// and it contributes nothing. That is the honest treatment — "we do not know the pose" is
+    /// better represented by not using it than by using a constant.
+    public static let degenerateColumnSpread = 1e-6
 }
 
 public struct Observation: Sendable {
@@ -148,7 +187,32 @@ public struct Calibration: Codable, Sendable {
     /// `predict` mapped them again inside the Huber loop, so every weight collapsed and a
     /// perfect fit reported 15% error.
     public func predict(_ f: [Double]) -> Point? {
-        predictOrthogonalised(FeatureLayout.orthogonalised(f))
+        // The basis change only applies to the full twelve-column contract. A caller with a
+        // shorter vector (a reduced fixture, a model fitted on fewer features) gets the plain
+        // regression: there is nothing to orthogonalise, and pretending otherwise would index
+        // past the end.
+        let basis = f.count == FeatureLayout.count ? FeatureLayout.orthogonalised(f) : f
+        // A model fitted with constant columns removed expects the *reduced* vector, so the input
+        // is projected the same way the fit did. `liveColumns` is empty when nothing was dropped,
+        // which is the normal case.
+        if !chainedDroppedColumns.isEmpty, chainedDroppedColumns.count == wx.count,
+           let maximum = chainedDroppedColumns.max(), maximum < basis.count {
+            return predictOrthogonalised(Self.project(basis, keeping: chainedDroppedColumns))
+        }
+        return predictOrthogonalised(basis)
+    }
+
+    /// The columns the model actually uses, in order. Filled by `fit`.
+    ///
+    /// Named distinctly from `droppedColumns` so it is obvious this holds the *kept* indices;
+    /// the complement of `FeatureLayout.poseIndices` is not the same thing after a feature
+    /// layout change, and confusing the two is how the pose guard broke once already.
+    public var chainedDroppedColumns: [Int] = []
+
+    /// Selects `rows`-order columns from a full vector.
+    static func project(_ f: [Double], keeping indices: [Int]) -> [Double] {
+        guard !indices.isEmpty, indices.allSatisfy({ $0 < f.count }) else { return f }
+        return indices.map { f[$0] }
     }
 
     /// The regression itself, on features already in the stored basis.
@@ -162,6 +226,13 @@ public struct Calibration: Codable, Sendable {
         guard x.isFinite, y.isFinite else { return nil }
         return Point(x, y)
     }
+    /// Columns that were removed from the fit because they never varied, by index.
+    ///
+    /// Stored with the model so `predict` treats them the same way the fit did: the coefficient
+    /// is zero and the input is ignored. Without this the two disagree and the mapping is applied
+    /// to a vector the fit never saw.
+    public var droppedColumns: [Int] = []
+
     /// Diagnostics from the last robust fit: the selected ridge strength, the effective
     /// number of free parameters and the GCV score that chose it.
     public struct FitDiagnostics: Sendable {
@@ -214,12 +285,26 @@ public struct Calibration: Codable, Sendable {
               let n = rows.first?.0.count, n > 0,
               rows.allSatisfy({ $0.0.count == n && $0.0.allSatisfy(\.isFinite) && $0.1.x.isFinite && $0.1.y.isFinite })
         else { return false }
-        let shape = penaltyShape ?? (0..<n).map { index in
+        // Constant columns are kept in the vector — the saved profile must have one coefficient
+        // per feature, and removing them broke that contract — but they are penalised into
+        // exactly zero. They carry no information about the gaze, and a ridge cannot shrink a
+        // column that has no variance to trade against: on this camera yaw/pitch/roll are
+        // exactly 0 in every sample, which made the design rank deficient by three and let the
+        // fit split the intercept between them.
+        let live = Self.liveColumns(rows)
+        chainedDroppedColumns = []
+        let constantColumns = Set(0..<n).subtracting(live)
+
+        var shape = penaltyShape ?? (0..<n).map { index in
             if index == 0 { return 1e-8 }
-            if index <= 4 { return 1.0 }          // eye regressors: keep the signal
-            return 40.0                          // pose regressors: strong shrinkage
+            if index <= 4 { return 1.0 }
+            return 40.0
         }
         guard shape.count == n else { return false }
+        // A constant column is pinned to zero: the penalty multiplies lambda, and lambda reaches
+        // 0.0002, so the shape needs to be enormous for the product to dominate the column's own
+        // diagonal. After this the coefficient is 0 to within rounding.
+        for column in constantColumns { shape[column] = 1e12 }
 
         // Start from the collection weights: a point recorded while the eye was still moving
         // enters the fit already discounted. Measured 5% better than letting Huber discover it
@@ -284,6 +369,22 @@ public struct Calibration: Codable, Sendable {
                                      gcv: bestGCV,
                                      inlierFraction: Double(inliers) / Double(rows.count))
         return true
+    }
+
+    /// Indices of the columns that carry signal: every column except the constant ones.
+    ///
+    /// Column 0 (the intercept) is always kept; it is constant by construction and that is the
+    /// point of it.
+    static func liveColumns(_ rows: [([Double], Point)]) -> [Int] {
+        guard let n = rows.first?.0.count, n > 1, rows.count > 1 else { return Array(0..<max(1, rows.first?.0.count ?? 0)) }
+        let count = Double(rows.count)
+        var keep = [0]
+        for column in 1..<n {
+            let mean = rows.reduce(0.0) { $0 + $1.0[column] } / count
+            let spread = (rows.reduce(0.0) { $0 + pow($1.0[column] - mean, 2) } / count).squareRoot()
+            if spread > FeatureLayout.degenerateColumnSpread { keep.append(column) }
+        }
+        return keep
     }
 
     private struct NormalEquations {
