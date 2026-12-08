@@ -32,6 +32,14 @@ if [[ "$MODE" == --neural ]]; then
         --face-model runtime/mediapipe/face_landmarker.task --eye-model runtime/saccade/eye_embedding.onnx --out "$OUT/saccade.jsonl"
     DATASETS+=("saccade=$OUT/saccade.jsonl")
 fi
+# BlazeGaze is an additional explicit opt-in, using an isolated Python environment.
+if [[ -n "${SG_BLAZE_ROOT:-}" ]]; then
+    "${SG_BLAZE_PYTHON:?Set SG_BLAZE_PYTHON to the compatible isolated interpreter}" scripts/research/blazegaze_replay.py \
+        "$SESSION/session.mov" "$SESSION/fixations.json" --upstream "$SG_BLAZE_ROOT" --out "$OUT/blazegaze.jsonl"
+    DATASETS+=("blazegaze=$OUT/blazegaze.jsonl")
+fi
 [[ ${#DATASETS[@]} -ge 2 ]] || { echo 'Fewer than two completed tracker exports'; exit 2; }
 "$PYTHON" scripts/research/paired_eval.py "${DATASETS[@]}" --out "$OUT/summary.json" --mlp --direct
+"$PYTHON" scripts/research/neural_decisions.py "${DATASETS[@]}" --out "$OUT/decisions.json"
 printf 'Numeric comparison: %s\nRaw feature data stays in the session directory. Do not upload it automatically.\n' "$OUT/summary.json"
+printf 'Decision comparison: %s\n' "$OUT/decisions.json"

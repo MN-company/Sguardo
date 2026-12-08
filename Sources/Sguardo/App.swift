@@ -89,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     .keyboardShortcut("<", modifiers: [.control])
                     .disabled(model.calibrating)
                 Button("Controlla permessi") { model.checkPermissions() }.disabled(model.demo)
+                Button("Esporta diagnostica sintetica…") { DiagnosticExport.present() }.disabled(model.demo)
                 Divider()
                 SettingsLink { Text("Impostazioni… (mouse e tastiera)") }
                     .keyboardShortcut(",", modifiers: [.command])
