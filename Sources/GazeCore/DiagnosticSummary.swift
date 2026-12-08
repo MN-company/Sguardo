@@ -9,7 +9,8 @@ public enum DiagnosticSummary {
         "pursuit_begin", "calibration_failure_presented", "retry_fired", "retry_skipped",
         "drift_check_finished", "activity_refused", "moving_phase_refused", "drift_refused",
         "camera_started", "camera_stalled", "camera_recovered", "tracking_health",
-        "repair_started", "restored", "settings_refreshed", "detail_mode", "shutdown"
+        "repair_started", "restored", "settings_refreshed", "detail_mode", "shutdown",
+        "shadow_decoder_summary", "geometry_invalidated", "profile_save_failed"
     ]
     private static let fields: Set<String> = [
         "rmse", "fit_error", "worst_error", "worst_jitter", "worst_hit_rate", "rows",
@@ -17,7 +18,9 @@ public enum DiagnosticSummary {
         "median_spread", "latency_ms", "agreement", "usable_fraction", "samples", "frames_seen",
         "valid", "supports_eyes", "gain", "measured_gain", "applied", "width", "height",
         "fps", "age_ms", "processing_ms", "queue_ms", "invalid_json_values", "snap", "snap_pull",
-        "comfort", "longer_dwell", "large_targets", "enabled", "sentence_assist"
+        "comfort", "longer_dwell", "large_targets", "enabled", "sentence_assist",
+        "motion_samples", "settled_samples", "eligible_frames", "missing_frames",
+        "shadow_candidates", "baseline_activations", "independent_experts", "fusion_available"
     ]
     public static func encode(logs: [Data]) throws -> Data {
         var rows: [[String: Any]] = []

@@ -76,4 +76,41 @@ check(boundedEvents == [.topRight], "explicit release restores bounded decoder")
 check(BoundedBayesianKeyDecoder.adaptiveMixture([(p(.topLeft),0.8),(p(.topLeft),0.6),([1,1,1,1,1,1],0.9)]).flatMap(Decoder.choice) == .topLeft, "two reliable experts with weak third")
 check(BoundedBayesianKeyDecoder.adaptiveMixture([(p(.topLeft),0.8),(p(.topLeft),0.6),(p(.topRight),0.1)]) == nil, "confident dissent veto")
 check(BoundedBayesianKeyDecoder.adaptiveMixture([(p(.topLeft),0.8),([1,1,1,1,1,1],0.9)]) == nil, "one expert cannot activate mixture")
+func streamScores(_ key: Int, count: Int) -> [Double] {
+    var p = Array(repeating: 0.001, count: count + 2); p[key] = 0.99; return p
+}
+var stream = StreamingKeyDecoder(), streamHits: [Int] = [], clock = 0.0
+func drive(_ key: Int, count: Int = 9, generation: UInt64 = 1, frames: Int = 35,
+           released: Bool = false, anchor: Bool = true, dropout: Bool = false) {
+    for frame in 0..<frames {
+        clock += 1.0/30
+        if let hit = stream.update(time: clock, layout: generation, keyCount: count,
+                                   scores: dropout && frame % 4 == 0 ? nil : streamScores(key, count: count),
+                                   anchorValid: anchor, released: released && frame == 0,
+                                   neutral: key == count) { streamHits.append(hit) }
+    }
+}
+drive(8)
+check(streamHits.isEmpty, "nine-key decoder starts locked")
+drive(9, frames: 15); drive(8, frames: 60)
+check(streamHits == [8], "compact board selection and no repeat")
+drive(4, released: true)
+check(streamHits == [8,4], "geometric move releases the latch")
+drive(1, count: 4, generation: 2)
+check(streamHits == [8,4], "layout change never activates parked gaze")
+drive(4, count: 4, generation: 2, frames: 15)
+drive(1, count: 4, generation: 2, frames: 60, dropout: true)
+check(streamHits == [8,4,1], "short missing frames pause dwell in continuous stream")
+drive(0, count: 4, generation: 2, anchor: false)
+drive(0, count: 4, generation: 2)
+check(streamHits == [8,4,1], "invalid anchor requires a new release")
+func expert(_ family: String, _ key: Int, reliability: Double = 0.9, quality: Double = 1) -> StreamingKeyDecoder.Expert {
+    .init(family: family, scores: streamScores(key, count: 9), reliability: reliability, quality: quality)
+}
+check(StreamingKeyDecoder.fuse([expert("Vision", 8), expert("Vision", 8, reliability: 0.8)], keyCount: 9) == nil,
+      "siblings never form a majority")
+check(StreamingKeyDecoder.fuse([expert("Vision", 8), expert("BlazeGaze", 8)], keyCount: 9).flatMap(StreamingKeyDecoder.choice) == 8,
+      "independent family agreement works on compact board")
+check(StreamingKeyDecoder.fuse([expert("Vision", 8), expert("BlazeGaze", 3)], keyCount: 9) == nil,
+      "confident cross-family dissent vetoes")
 print("\(checks) experimental native decoder checks passed")

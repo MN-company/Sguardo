@@ -20,6 +20,18 @@ struct Tile: Identifiable {
 @MainActor final class Model: ObservableObject {
     let demo: Bool
     let shadow: Bool
+    /// Opt-in, session-local observation of the experimental decoder. Never invokes select.
+    @Published var compareDecoders = false {
+        didSet { if oldValue != compareDecoders { resetShadowDecoder() } }
+    }
+    private var streamingDecoder = StreamingKeyDecoder()
+    private var shadowSignature: [String] = []
+    private var shadowGeneration: UInt64 = 0
+    private var shadowAnchor: Point?
+    private var shadowPreviousPoint: Point?
+    private var shadowFrames = 0, shadowCandidates = 0, shadowBaseline = 0
+    private var shadowMissing = 0
+    private var shadowLastReport: Double?
     let filterCutoff: Double
     var activeCalibrationProfile: CalibrationStore.Profile? {
         filterCutoff == AdaptiveFilter.defaultCutoff ? camera.calibrationProfile : nil
@@ -155,6 +167,7 @@ struct Tile: Identifiable {
 
     /// Sets the mapping's worth from the machine's side, so `readiness` never drifts from it.
     func setMappingState(_ state: MappingState) {
+        if state != .ready { resetShadowDecoder() }
         machine.setMapping(state)
         syncMappingFromMachine()
     }
@@ -312,6 +325,7 @@ struct Tile: Identifiable {
         preferences.preferLargeTargets = defaults.bool(forKey: SguardoSettings.largeTargets)
         showDiagnostics = defaults.bool(forKey: SguardoSettings.showTracking)
         contextSuggestionEnabled = !shadow && !demo && defaults.bool(forKey: SguardoSettings.contextSuggestion)
+        compareDecoders = !demo && (shadow || arguments.contains("--compare-decoders"))
     }
     private let systemOne = SystemOneDecisionModel()
     var evidence = [[Double]]() { didSet { cachedSuggestions = nil } }
@@ -647,6 +661,7 @@ struct Tile: Identifiable {
         guard active != foreground else { return }
         DiagnosticLog.shared.info(.session, "foreground", ["active": active, "paused": isPaused])
         foreground = active
+        resetShadowDecoder()
         // The machine keeps its own copy for `allowsSelection` and `consumesFrames`. It was never
         // updated, so those two always believed the app was frontmost: wiring selection to the
         // machine would have fired keys while the user was in another app.
@@ -1118,7 +1133,7 @@ struct Tile: Identifiable {
 
     func receive(_ o: Observation?, frameStart: Double? = nil,
                  now: Double = ProcessInfo.processInfo.systemUptime) {
-        guard foreground, calibrationFailure == nil else { return }
+        guard foreground, calibrationFailure == nil else { resetShadowDecoder(); return }
         // A paused calibration consumes nothing: no sample, no deadline, no repair, no timer.
         // Checked before anything else on purpose. A break is a break — the camera and the
         // window stay live, and that is all. Leaving the watchdog or the compact-verification
@@ -1150,6 +1165,7 @@ struct Tile: Identifiable {
         if let frameStart, now - frameStart >= 0.25 { result = .late }
         guard let o, o.quality >= 0.55, (0..<0.25).contains(now - o.time),
               !o.features.isEmpty, o.features.allSatisfy(\.isFinite) else {
+            if compareDecoders && isReady && !calibrating { shadowMissing += 1; streamingDecoder.noteMissing(time: frameStart ?? now) }
             handleTrackingGap(now: now)
             return
         }
@@ -1236,6 +1252,7 @@ struct Tile: Identifiable {
         let framePoseMeasured = FeatureLayout.poseIsMeasured(in: o.features, poseAvailable: o.poseAvailable)
         guard framePoseMeasured == calibration.poseMeasured else {
             result = .rejectedPose
+            resetShadowDecoder()
             poseRefusedFrames += 1
             stats.log("pose_unmeasured", ["frame": framePoseMeasured, "model": calibration.poseMeasured])
             return
@@ -1247,6 +1264,7 @@ struct Tile: Identifiable {
             }
             stats.log("pose_rejected", ["diffs_yaw_pitch_roll_x_y_w": diffs, "page": page])
             status = "Posa fuori dalla calibrazione: torna alla posizione iniziale o ricalibra."
+            resetShadowDecoder()
             resetTracking()
             return
         }
@@ -1386,6 +1404,10 @@ struct Tile: Identifiable {
         systemOneFast = decision.isFastPath
         let duration = sessionQualityAdvice(duration: decision.dwellDuration, now: o.time)
         dwellDuration = duration
+        if compareDecoders {
+            observeShadow(time: o.time, raw: p, filtered: smoothed, masses: masses,
+                          neutral: neutral, stable: settled, duration: duration)
+        }
         // While locked, a longer fixation on the tile arms the keyboard, so the eyes never
         // have to travel to the neutral strip. `accepted` already requires the same
         // probability, settling and readiness a normal selection needs, so the longer hold is
@@ -1394,6 +1416,7 @@ struct Tile: Identifiable {
         if let action = dwell.update(id, time: o.time, duration: duration,
                                      released: released, neutral: neutral,
                                      armingDuration: armingDuration), let tile = Int(action) {
+            if compareDecoders && isReady && !isRepairPage && !isPaused { shadowBaseline += 1 }
             lastSelectedTile = tile
             lastSelectionEcho = tiles.indices.contains(tile) ? tiles[tile].title : nil
             selectionToken += 1
@@ -1456,4 +1479,51 @@ struct Tile: Identifiable {
         isDwellLocked = dwell.locked
         progress = dwell.progress
     }
+    private func resetShadowDecoder() {
+        streamingDecoder.invalidate()
+        shadowSignature = []
+        shadowAnchor = nil; shadowPreviousPoint = nil
+    }
+
+    /// Never calls select or modifies the production mapping, dwell or text. Only aggregate
+    /// numeric counters are logged; neither tile labels nor key sequences are exported.
+    private func observeShadow(time: Double, raw: Point, filtered: Point, masses: [Double],
+                               neutral: Bool, stable: Bool, duration: Double) {
+        guard isReady, !calibrating, !isPaused, !isRepairPage, !demo else {
+            resetShadowDecoder(); return
+        }
+        let currentTiles = tiles
+        guard currentTiles.count == masses.count, masses.count >= 2 else { resetShadowDecoder(); return }
+        let signature = [page] + currentTiles.map { $0.id + "|" + $0.title + "|" + String($0.isEnabled) }
+        if signature != shadowSignature {
+            shadowGeneration &+= 1
+            if !shadowSignature.isEmpty { shadowAnchor = shadowPreviousPoint }
+            shadowSignature = signature
+        }
+        let released = shadowAnchor.map { raw.distance($0) >= max(0.055, filter.residualSpread * 3) } ?? false
+        let keyMasses = masses.indices.map { currentTiles[$0].isEnabled ? masses[$0] : 0 }
+        let neutralMass = Region("neutral", 0, 0, 1, 0.36).mass(filtered, sigma: sigma)
+        let outside = max(0, 1 - keyMasses.reduce(0, +) - neutralMass)
+        let inside = (0...1).contains(raw.x) && (0...1).contains(raw.y)
+        let scores: [Double]? = stable && inside ? keyMasses + [neutralMass, outside] : nil
+        shadowFrames += 1
+        if scores == nil { shadowMissing += 1 }
+        let chosen = streamingDecoder.update(time: time, layout: shadowGeneration,
+                                             keyCount: masses.count, scores: scores,
+                                             anchorValid: isReady, released: released && scores != nil,
+                                             neutral: neutral, dwell: max(0.58, duration))
+        if chosen != nil { shadowCandidates += 1; shadowAnchor = raw }
+        if scores != nil { shadowPreviousPoint = raw }
+        if shadowLastReport == nil { shadowLastReport = time }
+        if let last = shadowLastReport, time - last >= 10 {
+            DiagnosticLog.shared.info(.decision, "shadow_decoder_summary", [
+                "eligible_frames": shadowFrames, "missing_frames": shadowMissing,
+                "shadow_candidates": shadowCandidates, "baseline_activations": shadowBaseline,
+                "independent_experts": 1, "fusion_available": false
+            ])
+            shadowFrames = 0; shadowMissing = 0; shadowCandidates = 0; shadowBaseline = 0
+            shadowLastReport = time
+        }
+    }
+
 }

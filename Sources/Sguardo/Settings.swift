@@ -159,6 +159,13 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section("Laboratorio") {
+                Toggle("Confronta decoder bayesiano (solo osservazione)", isOn: $model.compareDecoders)
+                    .disabled(model.demo)
+                Text("Non seleziona tasti e non cambia la calibrazione. Registra soltanto conteggi numerici locali. Il confronto non usa ancora più tracker indipendenti in tempo reale.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             Section("Aiuto alla scrittura") {
                 Toggle("Suggerisci la prossima parola della frase", isOn: $sentenceAssist)
                     .onChange(of: sentenceAssist) { _, _ in model.refreshSettings() }
