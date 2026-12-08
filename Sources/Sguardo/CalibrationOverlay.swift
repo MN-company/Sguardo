@@ -161,7 +161,7 @@ struct CalibrationOverlay: View {
         case .drift(let anchor, let total):
             return "Verifica deriva · \(anchor + 1) di \(total)"
         case .verifying(let point, let total):
-            return "Verifica finale · \(point + 1) di \(total)"
+            return "\(model.residualSelectionComplete ? "Verifica finale" : "Selezione mappa") · \(point + 1) di \(total)"
         case nil:
             return model.motionActive ? "Segui il punto in movimento" : "Calibrazione"
         }

@@ -2103,4 +2103,40 @@ do {
     check(!FeatureLayout.poseIsMeasured(in: tilted.features, poseAvailable: false),
           "pose values without an availability flag are not trusted as a measurement")
 }
+// P0 independent audit regressions.
+let p0Head = CalibrationComparison(fit: fitTargets.map { p in
+    ([1, 0, 0, 0, 0, p.x, p.y, 0, 0, 0, 0, 0], p)
+}, validation: validationTargets.map { p in
+    ([1, 0, 0, 0, 0, p.x, p.y, 0, 0, 0, 0, 0], p)
+}, ridge: 0.000001)
+check((p0Head?.errors[.pose]?.rmse ?? 1) < 0.001, "P0 pose-only fit retains yaw and pitch")
+let p0Lid = CalibrationComparison(fit: fitTargets.map { p in
+    ([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, p.y], p)
+}, validation: validationTargets.map { p in
+    ([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, p.y], p)
+}, ridge: 0.000001)
+check((p0Lid?.errors[.eyesAndEyelid]?.rmse ?? 1) < (p0Lid?.errors[.pose]?.rmse ?? 0), "P0 eyelid is ocular evidence, not head pose")
+var p0Reference = Calibration(), p0Weighted = Calibration()
+let p0Rows = fitTargets.map { p in ([1.0, p.x, p.y], p) }
+let p0Augmented = p0Rows + [([1.0, 0.5, 0.5], Point(0.99, 0.99))]
+check(p0Reference.fitRobust(p0Rows, lambdaGrid: [0.002]), "P0 reference fit succeeds")
+check(p0Weighted.fitRobust(p0Augmented, lambdaGrid: [0.002], collectionWeights: Array(repeating: 1.0, count: p0Rows.count) + [0]), "P0 weighted fit succeeds")
+check(zip(p0Reference.wx, p0Weighted.wx).allSatisfy { abs($0 - $1) < 1e-10 } && zip(p0Reference.wy, p0Weighted.wy).allSatisfy { abs($0 - $1) < 1e-10 }, "P0 zero acquisition weight remains zero across IRLS iterations")
+var p0Invalid = Calibration()
+check(!p0Invalid.fitRobust(p0Rows, collectionWeights: Array(repeating: .nan, count: p0Rows.count)), "P0 rejects nonfinite collection weights")
+check(!p0Invalid.fitRobust(p0Rows, collectionWeights: Array(repeating: 0, count: p0Rows.count)), "P0 rejects insufficient positively weighted samples")
+check(CalibrationQuality.residualSelectionTargets.allSatisfy { p in
+    !CalibrationQuality.calibrationGrid.contains(p) && !CalibrationQuality.targets.contains(p) && !CalibrationQuality.compactExtraTargets.contains(p)
+}, "P0 model selection targets are distinct from training and final verification")
+check(CalibrationMapping.correct(Point(0.4, 0.6), gain: 1.1, field: nil).distance(Point(0.44, 0.66)) < 1e-12, "P0 shared fixed mapping applies measured gain")
+
+let p0Mailbox = LatestValueMailbox<Int>()
+check(p0Mailbox.offer(1), "P1 first sample schedules a consumer")
+check(!p0Mailbox.offer(2) && !p0Mailbox.offer(3), "P1 later samples replace pending value without scheduling")
+let p0Delivery = p0Mailbox.take()
+check(p0Delivery?.value == 3 && p0Delivery?.replaced == 2, "P1 consumer sees newest sample and exact replacement count")
+check(p0Mailbox.take() == nil && p0Mailbox.offer(4) && p0Mailbox.take()?.value == 4, "P1 mailbox rearms after consumption")
+let p0Optional = LatestValueMailbox<Int?>()
+check(p0Optional.offer(nil) && p0Optional.take() != nil, "P1 missing observation is a deliverable event")
+
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

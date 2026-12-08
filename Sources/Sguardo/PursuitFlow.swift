@@ -166,7 +166,7 @@ extension Model {
         var notes: [String] = []
         if result.isValid {
             if result.latency > 0.09 {
-                notes.append(String(format: "ritardo %.0f ms: la webcam consegna fotogrammi vecchi",
+                notes.append(String(format: "ritardo osservato %.0f ms (occhio e pipeline)",
                                     result.latency * 1000))
             } else {
                 notes.append(String(format: "ritardo %.0f ms", result.latency * 1000))
@@ -174,7 +174,7 @@ extension Model {
         } else {
             notes.append("ritardo non misurato")
         }
-        guard gain.isFinite, gain > 0.75, gain < 1.35 else {
+        guard result.isValid, gain.isFinite, gain > 0.75, gain < 1.35 else {
             pursuitNote = notes.joined(separator: " · ")
             return
         }

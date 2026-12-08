@@ -39,7 +39,11 @@ extension Model {
         retriedFitPoint = nil
         rows = []
         rowWeights = []
+        rowSpreads = []
         rowPoseMeasured = []
+        collectionPoseMode = nil
+        residualSelectionComplete = false
+        trainingRMSE = nil
         validationFixations = []
         validationFeatures = []
         index = 0
@@ -182,7 +186,7 @@ extension Model {
         if let anchor = driftAnchor {
             calibrationMessage = "Controllo deriva \(anchor + 1)/\(DriftCheck.targets.count) • guarda il punto"
         } else if index < targets.count {
-            calibrationMessage = "\(validation ? "Verifica indipendente" : "Calibrazione") \(index + 1)/\(targets.count) • guarda il punto"
+            calibrationMessage = "\(validation ? (residualSelectionComplete ? "Verifica indipendente" : "Selezione mappa") : "Calibrazione") \(index + 1)/\(targets.count) • guarda il punto"
         }
     }
 
@@ -387,6 +391,13 @@ extension Model {
     }
 
     func collect(_ o: Observation) {
+        guard o.features.count == FeatureLayout.count, o.features.allSatisfy(\.isFinite) else { return }
+        let measured = FeatureLayout.poseIsMeasured(in: o.features, poseAvailable: o.poseAvailable)
+        if collectionPoseMode == nil { collectionPoseMode = measured }
+        guard measured == collectionPoseMode else {
+            poseRefusedFrames += 1
+            return
+        }
         if stageStart == nil { stageStart = o.time }
         elapsed = o.time - stageStart!
         // Sampling now starts after the shorter settle and needs more samples: 30 instead of
@@ -410,7 +421,8 @@ extension Model {
             var valFilter = AdaptiveFilter(cutoff: filterCutoff)
             let smoothed = collected.compactMap { observation -> Point? in
                 guard let rawPt = calibration.predict(observation.features) else { return nil }
-                return valFilter.update(rawPt, time: observation.time)
+                let mapped = CalibrationMapping.correct(rawPt, gain: pursuitGainFactor, field: residualField)
+                return valFilter.update(mapped, time: observation.time)
             }
             if let retryingRegion {
                 validationFixations[retryingRegion] = smoothed
@@ -422,11 +434,13 @@ extension Model {
         } else if retryingFit, let outlier = retriedFitPoint, rows.indices.contains(outlier) {
             rows[outlier] = (mean, target)
             rowWeights[outlier] = weight
+            rowSpreads[outlier] = spread
             rowPoseMeasured[outlier] = poseMeasured
             stats.log("calibration_outlier_replaced", ["index": outlier])
         } else {
             rows.append((mean, target))
             rowWeights.append(weight)
+            rowSpreads.append(spread)
             rowPoseMeasured.append(poseMeasured)
         }
         collected = []
@@ -440,7 +454,7 @@ extension Model {
             // five refits with `retry=nil` in a row, which the user experiences as a calibration
             // that never ends.
             if !validation {
-                let movedOn = refitCalibration()
+                let movedOn = refitCalibration(runPursuitAfterFit: true)
                 retriedFitPoint = nil
                 if movedOn { return }
             } else {
@@ -455,7 +469,7 @@ extension Model {
                 _ = enterCalibrationStage(validation
                     ? .verifying(point: index, total: targets.count)
                     : .grid(point: index, total: targets.count))
-                calibrationMessage = "\(validation ? "Verifica indipendente" : "Calibrazione") \(index + 1)/\(targets.count) • guarda il punto"
+                calibrationMessage = "\(validation ? (residualSelectionComplete ? "Verifica indipendente" : "Selezione mappa") : "Calibrazione") \(index + 1)/\(targets.count) • guarda il punto"
                 return
             }
         }
@@ -476,7 +490,7 @@ extension Model {
     /// Fits the calibration, retrying a single grossly inconsistent fixation once.
     /// Returns true when the flow moved on (to validation, or to a single point retry).
     @discardableResult
-    func refitCalibration(runPursuitAfterFit: Bool = false) -> Bool {
+    func refitCalibration(runPursuitAfterFit: Bool) -> Bool {
         // A hard ceiling on fits per calibration.
         //
         // The log showed five `unstable_points_dropped` lines in twenty seconds: `refitCalibration`
@@ -495,6 +509,14 @@ extension Model {
             status = "La calibrazione non converge: la rifaccio da capo."
             endCalibrationActivity(savedMappingAvailable: false)
             scheduleRetry(after: 3, reason: "fit non convergente")
+            return true
+        }
+        guard rows.count == rowWeights.count, rows.count == rowPoseMeasured.count,
+              rows.count == rowSpreads.count, let firstPose = rowPoseMeasured.first,
+              rowPoseMeasured.allSatisfy({ $0 == firstPose }) else {
+            status = "Campioni incompatibili: ricalibrazione necessaria."
+            endCalibrationActivity(savedMappingAvailable: false)
+            scheduleRetry(after: 3, reason: "fit metadata mismatch")
             return true
         }
         let penalties = FeatureLayout.penalties()
@@ -519,7 +541,8 @@ extension Model {
             guard calibration.fitRobust(keptRows, penaltyShape: penalties,
                                         collectionWeights: keptWeights) else {
                 status = "Calibrazione fallita"
-                beginCalibration()
+                endCalibrationActivity(savedMappingAvailable: false)
+                scheduleRetry(after: 3, reason: "fit fallito")
                 return true
             }
         } else if dropped > 0 {
@@ -527,13 +550,15 @@ extension Model {
             // will amplify noise.
             status = "Troppi punti raccolti in movimento (\(dropped) su \(rows.count)): la calibrazione non è affidabile."
             calibrationMessage = "Restiamo fermi mentre il punto è fermo. Riprovo tra poco."
+            endCalibrationActivity(savedMappingAvailable: false)
             scheduleRetry(after: 5, reason: "punti instabili, troppi da scartare")
             return true
         } else {
             guard calibration.fitRobust(rows, penaltyShape: penalties,
                                         collectionWeights: rowWeights) else {
                 status = "Calibrazione fallita"
-                beginCalibration()
+                endCalibrationActivity(savedMappingAvailable: false)
+                scheduleRetry(after: 3, reason: "fit fallito")
                 return true
             }
         }
@@ -547,6 +572,7 @@ extension Model {
         // eye penalty made it worse (6.1x at 0.2 against 3.3x at 0.01). The fit is not
         // over-regularised or under-regularised — it is being asked to explain points that were
         // not fixations. The honest response is to drop them and calibrate again.
+        trainingRMSE = calibration.error
         let amplification = CalibrationStability.sigmaAmplification(of: calibration, over: rows)
         DiagnosticLog.shared.info(.calibration, "fit_conditioning", [
             "sigma_amplification": (amplification * 1000).rounded() / 1000,
@@ -575,6 +601,7 @@ extension Model {
                 "inlier_fraction": calibration.diagnostics?.inlierFraction ?? -1
             ])
             retriedFitPoint = nil
+            endCalibrationActivity(savedMappingAvailable: false)
             scheduleRetry(after: 5, reason: "mappa degenere")
 
             return true
@@ -609,7 +636,11 @@ extension Model {
         let residuals: [Double] = rows.enumerated().compactMap { index, row in
             calibration.predict(row.0).map { $0.distance(row.1) }
         }
-        guard residuals.count == rows.count else { return false }
+        guard residuals.count == rows.count else {
+            endCalibrationActivity(savedMappingAvailable: false)
+            scheduleRetry(after: 3, reason: "residui non calcolabili")
+            return true
+        }
         let sortedResiduals = residuals.sorted()
         let median = sortedResiduals[sortedResiduals.count / 2]
         // Ask for a repeated point only when one is *exceptional among the others*, and only
@@ -646,7 +677,7 @@ extension Model {
         // 11-column baseline for a 12-column feature vector, so the pose guard indexed past the
         // end and every frame was rejected as "head moved" — a silent, total tracking failure.
         let featureCount = rows.first?.0.count ?? FeatureLayout.count
-        baseline = (0..<featureCount).map { i in rows.map { $0.0[i] }.reduce(0, +) / Double(rows.count) }
+        baseline = (0..<featureCount).map { i in fittedRows.map { rows[$0].0[i] }.reduce(0, +) / Double(fittedRows.count) }
         // The pose columns count as measured only if every row the fit saw carried a
         // measurement; one placeholder among them makes the column a mixture, and the model is
         // then fitted on neither. Recorded with the model so the frame guard compares like with
@@ -655,13 +686,14 @@ extension Model {
         calibration.poseMeasured = fittedRows.allSatisfy { rowPoseMeasured[$0] }
         // Keep the fitted points: an online update is only accepted if it does not worsen the
         // mapping on them. Stored after the fit so they are the points that produced it.
-        anchorPoints = rows.map { (features: $0.0, target: $0.1) }
+        anchorPoints = fittedRows.map { (features: rows[$0].0, target: rows[$0].1) }
         online.reset()
         guard baseline.count == FeatureLayout.count else {
             DiagnosticLog.shared.error(.calibration, "baseline_shape",
                                        ["got": baseline.count, "expected": FeatureLayout.count])
             status = "Calibrazione incompatibile con questa versione: ricalibra."
-            beginCalibration()
+            endCalibrationActivity(savedMappingAvailable: false)
+            scheduleRetry(after: 3, reason: "baseline incompatibile")
             return true
         }
         // The calibration exists now. Measure the movement against it, then verify.
@@ -675,20 +707,28 @@ extension Model {
         return true
     }
 
-    /// Starts the independent verification, which is the last thing a calibration does.
+    /// Model selection first, then independent final verification on a different target set.
     func beginVerificationStage() {
         validation = true
         index = 0
-        targets = CalibrationQuality.targets
+        validationFixations = []
+        validationFeatures = []
+        targets = residualSelectionComplete ? CalibrationQuality.targets : CalibrationQuality.residualSelectionTargets
         target = targets[0]
         _ = enterCalibrationStage(.verifying(point: 0, total: targets.count))
-        calibrationMessage = "Verifica indipendente 1/\(targets.count) • guarda il punto"
+        calibrationMessage = "\(residualSelectionComplete ? "Verifica indipendente" : "Selezione mappa") 1/\(targets.count) • guarda il punto"
     }
 
     /// Completes the validation stage once every verification point has been seen.
     /// Returns true when the flow moved on (retry, compact verification or finish).
     @discardableResult
     private func proceedToValidationEnd(_ featureCount: Int, lastTime: Double) -> Bool {
+        if !residualSelectionComplete {
+            buildResidualField(validationFeatures: validationFeatures)
+            residualSelectionComplete = true
+            beginVerificationStage()
+            return true
+        }
         let required = CalibrationQuality.targets.count
         let corners = Array(validationFixations.prefix(required))
         let quality = CalibrationQuality(fixations: corners)
@@ -737,14 +777,11 @@ extension Model {
             precision = "Punti di verifica insufficienti"
         }
         if !pursuitNote.isEmpty { precision += " · " + pursuitNote }
-        let comparison = CalibrationComparison(fit: rows, validation: validationFeatures)
+        let comparison = CalibrationComparison(fit: anchorPoints.map { ($0.features, $0.target) }, validation: validationFeatures)
         let supportsEyes = comparison?.supportsEyeControl == true
-        // The residual field: measured here, decided here, on points the field was not built
-        // from. The verification targets are deliberately different from the lattice, which is
-        // exactly what makes them a generalisation test rather than a training score.
-        buildResidualField(validationFeatures: validationFeatures)
+        // The field was selected before this independent verification. Never tune it here.
         stats.log("calibration_validation", [
-            "fit_error": round(calibration.error * 10000) / 10000,
+            "fit_error": trainingRMSE ?? -1,
             "val_rmse": round((quality?.rmse ?? 1) * 10000) / 10000,
             "worst_error": round((quality?.worstError ?? 1) * 10000) / 10000,
             "worst_region_hit_rate": quality?.worstRegionHitRate ?? 0,
@@ -752,6 +789,7 @@ extension Model {
             "worst_jitter": round((quality?.worstJitter ?? 1) * 10000) / 10000,
             "layout": String(describing: layout),
             "eyes_rmse": round((comparison?.errors[.eyes]?.rmse ?? 1) * 10000) / 10000,
+            "eyes_eyelid_rmse": round((comparison?.errors[.eyesAndEyelid]?.rmse ?? 1) * 10000) / 10000,
             "pose_rmse": round((comparison?.errors[.pose]?.rmse ?? 1) * 10000) / 10000,
             "combined_rmse": round((comparison?.errors[.combined]?.rmse ?? 1) * 10000) / 10000,
             "supports_eyes": supportsEyes
@@ -763,7 +801,7 @@ extension Model {
             "worst_error": (quality?.worstError ?? 1),
             "worst_jitter": (quality?.worstJitter ?? 1),
             "worst_hit_rate": (quality?.worstRegionHitRate ?? 0),
-            "fit_error": calibration.error,
+            "fit_error": trainingRMSE ?? -1,
             "rows": rows.count
         ])
         guard layout != .unavailable && supportsEyes else {
@@ -802,7 +840,7 @@ extension Model {
         if let profile = activeCalibrationProfile {
             CalibrationStore.save(SavedCalibration(calibration: calibration, baseline: baseline,
                                                    layout: layout, precision: precision,
-                                                   residualField: residualField), for: profile)
+                                                   residualField: residualField, pursuitGainFactor: pursuitGainFactor, trainingRMSE: trainingRMSE), for: profile)
             stats.log("calibration_saved", ["layout": String(describing: layout), "val_rmse": round(calibration.error * 10000) / 10000])
         }
         let layoutName = preferences.permitsCompactLayout(quality: layout) ? "Layout compatto" : "Quattro regioni"
@@ -821,9 +859,10 @@ extension Model {
     private func buildResidualField(validationFeatures: [([Double], Point)]) {
         let side = 7
         let nodes = side * side
-        guard rows.count >= nodes else {
+        guard rows.count >= nodes, rowWeights.count == rows.count,
+              rowWeights.prefix(nodes).allSatisfy({ $0 >= 0.45 }) else {
             residualField = nil
-            residualFieldNote = "griglia incompleta (\(rows.count)/\(nodes))"
+            residualFieldNote = "griglia incompleta o con punti instabili (\(rows.count)/\(nodes))"
             return
         }
         // Predicted and target for the first `nodes` rows: the lattice, in its own order.
@@ -835,7 +874,7 @@ extension Model {
                 residualFieldNote = "predizione non calcolabile"
                 return
             }
-            pairs.append((predicted, rows[index].1))
+            pairs.append((CalibrationMapping.correct(predicted, gain: pursuitGainFactor, field: nil), rows[index].1))
         }
         let xs = pairs.map(\.target.x), ys = pairs.map(\.target.y)
         guard let x0 = xs.min(), let x1 = xs.max(),
@@ -855,7 +894,7 @@ extension Model {
         var base: [Point] = [], targets: [Point] = []
         for (features, target) in validationFeatures {
             guard let predicted = calibration.predict(features) else { continue }
-            base.append(predicted); targets.append(target)
+            base.append(CalibrationMapping.correct(predicted, gain: pursuitGainFactor, field: nil)); targets.append(target)
         }
         let verdict = ResidualFieldDecision.evaluate(base: base, target: targets, field: field)
         field.holdoutBefore = verdict.before
@@ -888,13 +927,8 @@ extension Model {
 
     /// Notes the reason a point was refused, so the retry can say what to do.
     private func calibrationPredictSpread(index: Int) -> Double {
-        // `rowWeights` store `collectionWeight`, which is 1/max(1,(spread/ref)^2) floored at
-        // 0.25. Inverting it recovers the spread without storing it a second time.
-        let reference = 0.012
-        guard rowWeights.indices.contains(index) else { return 0 }
-        let weight = max(0.25, rowWeights[index])
-        guard weight < 0.999 else { return 0 }
-        return reference / weight.squareRoot()
+        guard rowSpreads.indices.contains(index) else { return 0 }
+        return rowSpreads[index]
     }
 
     /// Mean distance of each sample from the point's own mean: how settled the eye was.

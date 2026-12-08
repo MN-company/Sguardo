@@ -14,6 +14,12 @@ public struct CalibrationQuality {
         Point(0.50, 0.23)
     ]
 
+    /// Model-selection fixations, distinct from both the fit lattice and final verification.
+    public static let residualSelectionTargets = [
+        Point(0.25, 0.43), Point(0.75, 0.43),
+        Point(0.25, 0.79), Point(0.75, 0.79), Point(0.56, 0.25)
+    ]
+
     /// Calibration grid: a 7x7 lattice plus the neutral strip centre = 50 points, sampled at
     /// 0.6 s each for 30 usable samples.
     ///

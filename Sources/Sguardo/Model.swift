@@ -4,6 +4,12 @@ import AVFoundation
 import ApplicationServices
 import GazeCore
 
+private struct CameraDelivery: Sendable {
+    let observation: Observation?
+    let captureTime: Double?
+    let deliveredAt: Double
+}
+
 struct Tile: Identifiable {
     let id: String
     let title: String
@@ -351,6 +357,10 @@ struct Tile: Identifiable {
     var baseline = [Double]()
     /// Per-point trust from collection spread; feeds the robust fit.
     var rowWeights = [Double]()
+    var rowSpreads = [Double]()
+    var collectionPoseMode: Bool?
+    var residualSelectionComplete = false
+    var trainingRMSE: Double?
     /// Per-point: whether the fitted row carries a measured head pose. Parallel to `rows`.
     /// The Vision landmarks-only pass never measures one, so this is false for every row until
     /// the rectangles pass is enabled; the model records the fact and the frame guard refuses a
@@ -382,7 +392,7 @@ struct Tile: Identifiable {
     /// (`pose_unmeasured`). With the rectangles pass off this stays at zero for a
     /// landmarks-only tracker; a rising count means the extractor and the model disagree,
     /// which is the signal for when the flag may (or must not) be turned on.
-    private(set) var poseRefusedFrames = 0
+    var poseRefusedFrames = 0
     /// Throttles the "waiting for a retry" notice, so it does not churn the status line.
     var lastRetryNotice = 0.0
     /// Frames that arrived while a drift anchor was being collected. Distinguishes "the camera
@@ -456,11 +466,13 @@ struct Tile: Identifiable {
             layout = saved.layout
             precision = saved.precision
             residualField = saved.residualField
+            pursuitGainFactor = saved.pursuitGainFactor ?? 1
+            trainingRMSE = saved.trainingRMSE
             // A saved profile is *unverified* until this session's geometry has checked it.
             setMappingState(.unverified)
             beginDriftCheck(checkingSavedCalibration: true)
             status = "Verifica rapida della calibrazione salvata."
-            stats.log("calibration_loaded", ["layout": saved.layoutRaw, "fit_error": round(calibration.error * 10000) / 10000])
+            stats.log("calibration_loaded", ["layout": saved.layoutRaw, "fit_error": trainingRMSE ?? -1, "val_rmse": calibration.error])
         } else {
             // Say why the saved calibration is not being used. Silently recalibrating is
             // what makes people think the app forgot their setup for no reason.
@@ -478,8 +490,22 @@ struct Tile: Identifiable {
             }
             beginCalibration()
         }
+        let mailbox = LatestValueMailbox<CameraDelivery>()
         camera.onSample = { [weak self] observation, frameStart in
-            Task { @MainActor in self?.receive(observation, frameStart: frameStart) }
+            let delivery = CameraDelivery(observation: observation, captureTime: frameStart,
+                                          deliveredAt: ProcessInfo.processInfo.systemUptime)
+            guard mailbox.offer(delivery) else { return }
+            Task { @MainActor in
+                guard let entry = mailbox.take(), let self else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                if entry.replaced > 0 {
+                    DiagnosticLog.shared.detail(.tracking, "coalesced_frames", [
+                        "count": entry.replaced,
+                        "main_queue_ms": (max(0, now - entry.value.deliveredAt) * 1000).rounded()
+                    ])
+                }
+                self.receive(entry.value.observation, frameStart: entry.value.captureTime, now: now)
+            }
         }
         camera.onNeedsManualRetry = { [weak self] in
             Task { @MainActor in
@@ -730,6 +756,8 @@ struct Tile: Identifiable {
             layout = saved.layout
             precision = saved.precision
             residualField = saved.residualField
+            pursuitGainFactor = saved.pursuitGainFactor ?? 1
+            trainingRMSE = saved.trainingRMSE
             page = "calibration"
             // Offer the check, do not assume it passed. The drift check is the same test startup
             // uses, so an aborted calibration ends in a verifiable state.
@@ -1037,7 +1065,7 @@ struct Tile: Identifiable {
                     lastRejectedLog = now
                     DiagnosticLog.shared.detail(.tracking, "frame_\(result)",
                         ["delay_ms": ((now - frameStart) * 1000).rounded(),
-                         "age_ms": o.map { (($0.time - now) * 1000).rounded() } ?? -1,
+                         "age_ms": o.map { ((now - $0.time) * 1000).rounded() } ?? -1,
                          "quality": o?.quality ?? -1,
                          "page": page, "calibrating": calibrating])
                 }
@@ -1066,6 +1094,11 @@ struct Tile: Identifiable {
             return
         }
         if pursuitActive {
+            guard FeatureLayout.poseIsMeasured(in: o.features, poseAvailable: o.poseAvailable) == calibration.poseMeasured else {
+                result = .rejectedPose
+                poseRefusedFrames += 1
+                return
+            }
             result = .accepted
             // Raw prediction: the pursuit measures the mapping, so it must not be given a
             // mapping already corrected by the quantity it is measuring.
@@ -1073,6 +1106,11 @@ struct Tile: Identifiable {
             return
         }
         if calibrating && driftAnchor == nil {
+            if let mode = collectionPoseMode, mode != FeatureLayout.poseIsMeasured(in: o.features, poseAvailable: o.poseAvailable) {
+                result = .rejectedPose
+                poseRefusedFrames += 1
+                return
+            }
             result = .accepted
             // A pending retry means the calibration is about to be restarted; collecting into
             // it is pointless. The first version *silently* discarded every sample, so the grid
@@ -1147,9 +1185,7 @@ struct Tile: Identifiable {
         // the field is sampled, which is not what a head movement does.
         // The measured gain of the moving phase, applied to every prediction. It corrects a
         // mapping that under- or over-shoots, which no static point can reveal.
-        let gained = pursuitGainFactor == 1 ? raw
-            : Point(raw.x * pursuitGainFactor, raw.y * pursuitGainFactor)
-        let mapped = residualField.map { $0.correct(gained) } ?? gained
+        let mapped = CalibrationMapping.correct(raw, gain: pursuitGainFactor, field: residualField)
         if let anchor = driftAnchor {
             driftFramesSeen += 1
             // The anchor measures where the mapping — including the field — puts the gaze.

@@ -301,7 +301,7 @@ private func checkSimulatedGaze(_ model: Model) {
         precondition(model.calibrationProgress > 0, "sampling resumes after the pause")
         // Finish the calibration normally to leave the model usable for the rest of the suite.
         let remaining = CalibrationQuality.calibrationGrid.count
-            + CalibrationQuality.targets.count + CalibrationQuality.compactExtraTargets.count + 4
+            + CalibrationQuality.residualSelectionTargets.count + CalibrationQuality.targets.count + CalibrationQuality.compactExtraTargets.count + 4
         for _ in 0..<remaining { frame(firstTarget) }
         if model.calibrating { model.abortCalibration() }
         if model.calibrationPaused { model.toggleCalibrationPause() }
@@ -317,7 +317,7 @@ private func checkSimulatedGaze(_ model: Model) {
         // Enough iterations for the real grid plus verification plus the optional compact
         // pass. A hard-coded 15 silently stopped covering the case when the grid grew.
         let iterations = CalibrationQuality.calibrationGrid.count
-            + CalibrationQuality.targets.count
+            + CalibrationQuality.residualSelectionTargets.count + CalibrationQuality.targets.count
             + CalibrationQuality.compactExtraTargets.count + 4
         for _ in 0..<iterations {
             guard model.calibrating, model.calibrationRetry == nil else { break }
@@ -329,16 +329,17 @@ private func checkSimulatedGaze(_ model: Model) {
             let target = model.target
             let index = model.index
             let validating = model.validation
+            let selectionComplete = model.residualSelectionComplete
             // Enough frames for the settle plus the required samples. Derived from the real
             // constants so raising the sample count does not silently break the harness.
             let framesPerPoint = Int((CalibrationQuality.settleSeconds + Double(CalibrationQuality.samplesPerPoint) / 30.0) * 30) + 20
             for frameNumber in 0..<framesPerPoint {
-                guard model.calibrating, model.index == index, model.validation == validating else { break }
+                guard model.calibrating, model.index == index, model.validation == validating, model.residualSelectionComplete == selectionComplete else { break }
                 if frameNumber == framesPerPoint / 2 {
                     time += 0.15
                     model.receive(nil, now: time)
                 }
-                let sampleTarget = missFirstRegion && validating && index == 0
+                let sampleTarget = missFirstRegion && validating && model.residualSelectionComplete && index == 0 && model.retriedValidationRegion == nil
                     ? Point(target.x, target.y - 0.10) : target
                 frame(sampleTarget)
             }
@@ -688,10 +689,11 @@ private func checkSimulatedGaze(_ model: Model) {
             let target = model.target
             let index = model.index
             let validating = model.validation
+            let selectionComplete = model.residualSelectionComplete
             let framesPerPoint = Int((CalibrationQuality.settleSeconds
                 + Double(CalibrationQuality.samplesPerPoint) / 30.0) * 30) + 20
             for frameNumber in 0..<framesPerPoint {
-                if !model.calibrating || model.index != index || model.validation != validating { break }
+                if !model.calibrating || model.index != index || model.validation != validating || model.residualSelectionComplete != selectionComplete { break }
                 if frameNumber == framesPerPoint / 2 {
                     time += 0.15
                     model.receive(nil, now: time)

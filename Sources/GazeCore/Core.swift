@@ -349,8 +349,12 @@ public struct Calibration: Codable, Sendable {
         // Start from the collection weights: a point recorded while the eye was still moving
         // enters the fit already discounted. Measured 5% better than letting Huber discover it
         // afterwards, on a bench where 15% of points are collected badly.
-        var weights = collectionWeights ?? Array(repeating: 1.0, count: rows.count)
-        guard weights.count == rows.count else { return false }
+        let baseWeights = collectionWeights ?? Array(repeating: 1.0, count: rows.count)
+        guard baseWeights.count == rows.count,
+              baseWeights.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }),
+              baseWeights.filter({ $0 > 0 }).count >= 9,
+              huberDelta.isFinite && huberDelta > 0 else { return false }
+        var weights = baseWeights
         var bestLambda = lambdaGrid.first ?? 0.002
         var bestGCV = Double.infinity
         var bestDOF = 0.0
@@ -390,7 +394,8 @@ public struct Calibration: Codable, Sendable {
             var changed = false
             for index in rows.indices {
                 let residual = self.predictOrthogonalised(rows[index].0)?.distance(rows[index].1) ?? .infinity
-                let weight = residual.isFinite ? min(1, huberDelta / max(residual, 1e-9)) : 0
+                let huberWeight = residual.isFinite ? min(1, huberDelta / max(residual, 1e-9)) : 0
+                let weight = baseWeights[index] * huberWeight
                 if abs(weight - weights[index]) > 1e-4 { changed = true }
                 weights[index] = weight
             }
@@ -400,10 +405,18 @@ public struct Calibration: Codable, Sendable {
 
         guard let normal = Self.weightedNormal(rows, weights: bestWeights, shape: shape, lambda: bestLambda, n: n),
               let solution = Self.solveWeighted(normal, n: n) else { return false }
+        if let finalGCV = Self.generalizedCrossValidation(normal, solution: solution, weights: bestWeights, rows: rows, n: n) {
+            bestGCV = finalGCV.score
+            bestDOF = finalGCV.degreesOfFreedom
+        }
         wx = solution.x
         wy = solution.y
         error = sqrt(rows.reduce(0) { $0 + pow(predictOrthogonalised($1.0)?.distance($1.1) ?? 1, 2) } / Double(rows.count))
-        let inliers = bestWeights.filter { $0 > 0.5 }.count
+        // Report Huber inliers independently of acquisition trust.
+        let inliers = rows.filter { row in
+            guard let p = predictOrthogonalised(row.0) else { return false }
+            return p.distance(row.1) < 2 * huberDelta
+        }.count
         diagnostics = FitDiagnostics(lambda: bestLambda,
                                      effectiveDegreesOfFreedom: bestDOF,
                                      gcv: bestGCV,

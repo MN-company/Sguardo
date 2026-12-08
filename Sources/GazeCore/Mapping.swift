@@ -280,3 +280,10 @@ public enum ResidualFieldDecision {
                        reason: String(format: "guadagno %.0f%% sui punti di verifica", improvement * 100))
     }
 }
+/// The same fixed mapping must be used for validation, drift and live tracking.
+public enum CalibrationMapping {
+    public static func correct(_ raw: Point, gain: Double, field: ResidualSurface?) -> Point {
+        let gained = Point(raw.x * gain, raw.y * gain)
+        return field?.correct(gained) ?? gained
+    }
+}

@@ -14,6 +14,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var attempts = 0
     private var lastFrame = 0.0
     private var reportedFrames = false
+    private var lastTimingLog = 0.0
     private var watchdog: DispatchSourceTimer?
     private var requested = false
     private var interrupted = false
@@ -310,6 +311,15 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             ])
             attempts = 0
             onStatus?(usesExperimentalIris ? "Webcam locale attiva · MediaPipe sperimentale." : "Webcam locale attiva · Vision.")
+        }
+        let finished = ProcessInfo.processInfo.systemUptime
+        if finished - lastTimingLog >= 1 {
+            lastTimingLog = finished
+            DiagnosticLog.shared.detail(.camera, "frame_timing", [
+                "capture_age_ms": (max(0, arrival - t) * 1000).rounded(),
+                "processing_ms": (max(0, finished - arrival) * 1000).rounded(),
+                "capture_to_delivery_ms": (max(0, finished - t) * 1000).rounded()
+            ])
         }
         onSample?(observation, t)
     }

@@ -4,10 +4,11 @@ import GazeCore
 /// Persists validated calibrations locally so the model improves/persists across launches
 /// and invalidates automatically when the algorithm version changes.
 struct SavedCalibration: Codable {
+    /// 10: independent final verification and persisted gain.
     /// 9: the eye columns are stored in an orthogonalised basis (mean/difference instead of
     /// left/right). The numbers in an older file *look* valid but mean something else: applying
     /// them would silently predict the wrong place, so the whole profile is refused.
-    static let currentAlgorithmVersion = 9
+    static let currentAlgorithmVersion = 10
     let algorithmVersion: Int
     let calibration: Calibration
     let baseline: [Double]
@@ -17,6 +18,8 @@ struct SavedCalibration: Codable {
     /// Optional so a v8 file written before the field existed still decodes; absent means the
     /// linear mapping only, which is a valid state (the field can be refused).
     var residualField: ResidualSurface?
+    var pursuitGainFactor: Double?
+    var trainingRMSE: Double?
 
     var layout: CalibrationQuality.Layout {
         switch layoutRaw {
@@ -27,11 +30,14 @@ struct SavedCalibration: Codable {
     }
 
     init(calibration: Calibration, baseline: [Double], layout: CalibrationQuality.Layout,
-         precision: String, residualField: ResidualSurface? = nil) {
+         precision: String, residualField: ResidualSurface? = nil,
+         pursuitGainFactor: Double? = nil, trainingRMSE: Double? = nil) {
         self.algorithmVersion = Self.currentAlgorithmVersion
         self.calibration = calibration
         self.baseline = baseline
         self.residualField = residualField
+        self.pursuitGainFactor = pursuitGainFactor
+        self.trainingRMSE = trainingRMSE
         switch layout {
         case .compact: self.layoutRaw = "compact"
         case .spacious: self.layoutRaw = "spacious"
@@ -55,7 +61,7 @@ struct SavedCalibration: Codable {
         /// order, so a v7 profile keeps working until the next full calibration writes a v8.
         var legacyFilenames: [String] {
             let suffix = self == .vision ? "" : "-mediapipe"
-            return [].map { "calibration\(suffix)-v\($0).json" }
+            return [9].map { "calibration\(suffix)-v\($0).json" }
         }
     }
 
@@ -71,7 +77,7 @@ struct SavedCalibration: Codable {
     /// the pose guard are unchanged, so a v7 profile predicts exactly what it predicted before:
     /// refusing it would force eighty seconds of calibration to gain nothing. What a v7 profile
     /// lacks is the second stage, which is built on the next full calibration.
-    static let compatibleVersions: Set<Int> = [9]
+    static let compatibleVersions: Set<Int> = [10]
 
     enum LoadFailure: Error, Equatable {
         /// Nothing on disk for this tracker.
@@ -127,6 +133,7 @@ struct SavedCalibration: Codable {
             return .failure(.oldVersion(saved.algorithmVersion))
         }
         guard saved.layout != .unavailable,
+              (0.75...1.35).contains(saved.pursuitGainFactor ?? 1),
               saved.calibration.error.isFinite, (0..<0.20).contains(saved.calibration.error),
               saved.baseline.count == FeatureLayout.count,
               saved.calibration.wx.count == FeatureLayout.count,

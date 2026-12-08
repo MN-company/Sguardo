@@ -47,6 +47,8 @@ public final class IrisLandmarks {
                                      Int32(CVPixelBufferGetWidth(buffer)), Int32(CVPixelBufferGetHeight(buffer)),
                                      timestamp, &vector)
         guard result >= 0 else { throw Failure.frame }
-        return result == 1 ? Observation(vector, time: time, quality: 1) : nil
+        // C returns success only when it extracted a finite facial transform and pose.
+        // quality=1 is a legacy validity sentinel, NOT a calibrated confidence score.
+        return result == 1 ? Observation(vector, time: time, quality: 1, poseAvailable: true) : nil
     }
 }
