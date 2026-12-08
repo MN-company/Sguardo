@@ -364,7 +364,7 @@ extension Model {
             if i == 2 { cancelMotionCheck() }
         case "destination":
             if i == 0 {
-                if demo || (!text.isEmpty && insertion.target?.isTerminated == false) { page = "confirm" }
+                if demo || (shadow && !text.isEmpty) || (!text.isEmpty && insertion.target?.isTerminated == false) { page = "confirm" }
                 else { status = text.isEmpty ? "Scrivi qualcosa prima di inserire." : "Scegli un'app aperta come destinazione." }
             }
             if i == 1 {
@@ -382,7 +382,10 @@ extension Model {
             if i == 3 { page = "destination" }
         case "confirm":
             if i == 0 {
-                if demo { status = "In demo il testo rimane in Sguardo." }
+                if demo || shadow {
+                    status = shadow ? "Shadow: inserimento simulato, nessun testo inviato." : "In demo il testo rimane in Sguardo."
+                    if shadow { DiagnosticLog.shared.info(.decision, "shadow_insert", ["characters": text.count]) }
+                }
                 else { insertion.insert(text) { [weak self] message in self?.status = message } }
             }
             page = "root"

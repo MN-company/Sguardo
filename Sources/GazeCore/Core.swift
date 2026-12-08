@@ -28,6 +28,13 @@ public struct EyeGeometry: Sendable {
         self.orientation = orientation
     }
 
+    /// Vision landmark coordinates are relative to the face bounding box (lower-left).
+    /// Convert them once into full-frame normalized coordinates before any image crop.
+    public static func imagePoint(_ point: CGPoint, in faceBox: CGRect) -> CGPoint {
+        CGPoint(x: faceBox.minX + point.x * faceBox.width,
+                y: faceBox.minY + point.y * faceBox.height)
+    }
+
     /// Centre of the two eye regions, in normalised image coordinates.
     public var eyeCentre: CGPoint? {
         guard !leftEye.isEmpty, !rightEye.isEmpty else { return nil }

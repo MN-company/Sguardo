@@ -19,11 +19,15 @@ struct Tile: Identifiable {
 
 @MainActor final class Model: ObservableObject {
     let demo: Bool
+    let shadow: Bool
     let filterCutoff: Double
     var activeCalibrationProfile: CalibrationStore.Profile? {
         filterCutoff == AdaptiveFilter.defaultCutoff ? camera.calibrationProfile : nil
     }
-    @Published var foreground = false
+    private var frameFence = FrameFence()
+    private var staleGenerationFrames = 0
+    private func advanceFrameFence() { frameFence.advance(at: ProcessInfo.processInfo.systemUptime) }
+    @Published var foreground = false { didSet { if foreground != oldValue { advanceFrameFence() } } }
     @Published var showDiagnostics = false
     @Published private(set) var diagnosticsLabel = "In attesa di fotogrammi…"
     private var diagnostics = TrackingDiagnostics()
@@ -42,7 +46,7 @@ struct Tile: Identifiable {
     @Published var hover: String?
     /// Explicit readiness of the gaze mapping; see `Readiness`.
     @Published var readiness: Readiness = .needsCalibration
-    @Published var page = "root"
+    @Published var page = "root" { didSet { if page != oldValue { advanceFrameFence() } } }
     /// True when automatic camera recovery gave up: the System page then shows a retry tile
     /// the gaze can actually reach, instead of a menu item that needs a mouse.
     @Published var showRetryTile = false
@@ -101,36 +105,41 @@ struct Tile: Identifiable {
                 "requested": "calibration", "current": machine.activity.label
             ])
         }
+        if started { advanceFrameFence() }
         return started
     }
 
     /// Enters a calibration stage, if a calibration is genuinely running.
     @discardableResult
     func enterCalibrationStage(_ stage: Activity.CalibrationStage) -> Bool {
-        machine.enter(stage)
+        let entered = machine.enter(stage)
+        if entered { advanceFrameFence() }
+        return entered
     }
 
     /// Ends the calibration and states what the mapping is worth.
     func endCalibrationActivity(savedMappingAvailable: Bool) {
+        advanceFrameFence()
         machine.endCalibration(savedMappingAvailable: savedMappingAvailable)
         syncMappingFromMachine()
     }
 
     /// The calibration succeeded.
     func finishCalibrationActivity() {
+        advanceFrameFence()
         machine.finishCalibration()
         syncMappingFromMachine()
     }
 
     @discardableResult
-    func beginMotionActivity() -> Bool { machine.startMotionCheck() }
+    func beginMotionActivity() -> Bool { let ok = machine.startMotionCheck(); if ok { advanceFrameFence() }; return ok }
     @discardableResult
-    func beginGuidedActivity() -> Bool { machine.startGuidedTest() }
-    func endActivity() { machine.endFlow() }
+    func beginGuidedActivity() -> Bool { let ok = machine.startGuidedTest(); if ok { advanceFrameFence() }; return ok }
+    func endActivity() { advanceFrameFence(); machine.endFlow() }
 
     /// Pauses or resumes a calibration; returns the stage to rebuild on resume.
-    func pauseCalibrationActivity() -> Bool { machine.pauseCalibration() }
-    func resumeCalibrationActivity() -> Activity.CalibrationStage? { machine.resumeCalibration() }
+    func pauseCalibrationActivity() -> Bool { let ok = machine.pauseCalibration(); if ok { advanceFrameFence() }; return ok }
+    func resumeCalibrationActivity() -> Activity.CalibrationStage? { let stage = machine.resumeCalibration(); if stage != nil { advanceFrameFence() }; return stage }
 
     /// Keeps `readiness`, the legacy view of the mapping, in step with the machine.
     private func syncMappingFromMachine() {
@@ -147,7 +156,13 @@ struct Tile: Identifiable {
         syncMappingFromMachine()
     }
 
-    @Published var target = Point(0.15, 0.2)
+    @Published var target = Point(0.15, 0.2) {
+        didSet {
+            // Fixed calibration targets mark new sample epochs. A moving target must not
+            // invalidate its own frame stream on every animation update.
+            if target != oldValue && calibrating && !motionActive && !pursuitActive { advanceFrameFence() }
+        }
+    }
     @Published var calibrationMessage = "Guarda il punto. Non muovere intenzionalmente la testa."
     @Published var precision = "Non misurata"
     /// Explains, once, why a saved calibration was discarded.
@@ -155,6 +170,7 @@ struct Tile: Identifiable {
     @Published var isPaused = false {
         didSet {
             guard isPaused != oldValue else { return }
+            advanceFrameFence()
             // Pause and resume reset the interaction state, whichever path triggered them
             // (Ctrl + <, the pause tile, a test). A stale anchor must never keep a key
             // blocked, and the resume must ask for a deliberate fixation.
@@ -267,6 +283,7 @@ struct Tile: Identifiable {
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         demo = arguments.contains("--demo")
+        shadow = arguments.contains("--shadow")
         camera = Camera(arguments: arguments)
         if let index = arguments.firstIndex(of: "--pointer-filter"),
            arguments.indices.contains(index + 1) {
@@ -504,6 +521,14 @@ struct Tile: Identifiable {
                         "main_queue_ms": (max(0, now - entry.value.deliveredAt) * 1000).rounded()
                     ])
                 }
+                if let capture = entry.value.captureTime, !self.frameFence.accepts(captureTime: capture) {
+                    self.staleGenerationFrames += 1
+                    if self.staleGenerationFrames == 1 || self.staleGenerationFrames % 30 == 0 {
+                        DiagnosticLog.shared.detail(.tracking, "stale_generation_frame", [
+                            "count": self.staleGenerationFrames, "generation": self.frameFence.generation])
+                    }
+                    return
+                }
                 self.receive(entry.value.observation, frameStart: entry.value.captureTime, now: now)
             }
         }
@@ -646,6 +671,7 @@ struct Tile: Identifiable {
     /// prompt is a system dialog with no "no": it must not reappear on every launch and train
     /// the user to dismiss it without reading.
     private func requestAccessibilityOnce() {
+        guard !shadow else { return }
         let key = "sguardo.accessibilityAsked"
         guard !UserDefaults.standard.bool(forKey: key) else { return }
         UserDefaults.standard.set(true, forKey: key)

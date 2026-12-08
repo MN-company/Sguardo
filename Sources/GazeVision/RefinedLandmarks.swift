@@ -71,7 +71,8 @@ public enum RefinedLandmarks {
         features[2] = refinedEyes.left.y
         features[3] = refinedEyes.right.x
         features[4] = refinedEyes.right.y
-        let observation = Observation(features, time: time, quality: face.quality, poseAvailable: face.poseAvailable)
+        let observation = Observation(features, time: time, quality: face.quality,
+                                      eyeGeometry: face.eyeGeometry, poseAvailable: face.poseAvailable)
         return Result(observation: observation, refined: true, cropSize: crop.side)
     }
 
@@ -92,6 +93,7 @@ public enum RefinedLandmarks {
         // crop in place. The audit caught it; the type now makes it hard to repeat, because
         // ratios and image coordinates are different fields.
         guard let geometry = face.eyeGeometry,
+              geometry.orientation == .up,
               let eyeCentre = geometry.eyeCentre,
               let interocular = geometry.interocular,
               interocular > 0.005 else { return nil }
@@ -106,7 +108,7 @@ public enum RefinedLandmarks {
 
         // Vision's cropRect uses a lower-left origin; the buffer is top-down.
         var rect = CGRect(x: (midX - side / 2) / width,
-                          y: 1 - (midY + side / 2) / height,
+                          y: (midY - side / 2) / height,
                           width: side / width,
                           height: side / height)
         rect.origin.x = min(max(0, rect.origin.x), 1 - rect.size.width)

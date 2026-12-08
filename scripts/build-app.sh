@@ -31,10 +31,12 @@ chmod +x "$APP/Contents/MacOS/Sguardo"
 
 # The runtime must live *inside* the bundle. Resolving it relative to the bundle put it at
 # ~/Applications/runtime/mediapipe, which never existed, so the toggle stayed disabled forever.
-if [[ -d runtime/mediapipe ]]; then
+if [[ -f runtime/mediapipe/libmediapipe.dylib && -f runtime/mediapipe/face_landmarker.task ]]; then
     mkdir -p "$APP/Contents/Resources/mediapipe"
     cp runtime/mediapipe/libmediapipe.dylib runtime/mediapipe/face_landmarker.task \
        "$APP/Contents/Resources/mediapipe/"
+elif [[ -d runtime/mediapipe ]]; then
+    printf '%s\n' "warning: runtime MediaPipe incompleto; build Vision-only" >&2
 fi
 
 # A privacy manifest is required for the APIs this app touches (UserDefaults, file timestamps).
@@ -103,7 +105,7 @@ fail=0
 if ! codesign -d --entitlements - "$APP" 2>&1 | grep -q "com.apple.security.device.camera"; then
     printf '%s\n' "ERROR: entitlement fotocamera assente nella firma" >&2; fail=1
 fi
-if [[ -d runtime/mediapipe && ! -f "$APP/Contents/Resources/mediapipe/libmediapipe.dylib" ]]; then
+if [[ -f runtime/mediapipe/libmediapipe.dylib && -f runtime/mediapipe/face_landmarker.task && ! -f "$APP/Contents/Resources/mediapipe/libmediapipe.dylib" ]]; then
     printf '%s\n' "ERROR: runtime MediaPipe richiesto ma non copiato" >&2; fail=1
 fi
 if [[ ! -f "$APP/Contents/Resources/PrivacyInfo.xcprivacy" ]]; then
@@ -119,8 +121,11 @@ if [[ -d "$DEST" ]]; then
     rm -rf "$DEST.old"
     mv "$DEST" "$DEST.old"
 fi
-mv "$APP" "$DEST"
-rm -rf "$DEST.old"
+if ! mv "$APP" "$DEST"; then
+    if [[ -d "$DEST.old" && ! -e "$DEST" ]]; then mv "$DEST.old" "$DEST"; fi
+    exit 1
+fi
+# Keep the previous verified installation for manual rollback.
 
 printf '%s\n' "App: $DEST"
 printf '%s\n' "  versione $VERSION ($BUILD_NUMBER)"

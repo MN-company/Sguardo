@@ -2139,4 +2139,34 @@ check(p0Mailbox.take() == nil && p0Mailbox.offer(4) && p0Mailbox.take()?.value =
 let p0Optional = LatestValueMailbox<Int?>()
 check(p0Optional.offer(nil) && p0Optional.take() != nil, "P1 missing observation is a deliverable event")
 
+// Experimental QR and nested calibration: not a production default.
+do {
+    let p = EyeGeometry.imagePoint(CGPoint(x: 0.25, y: 0.75), in: CGRect(x: 0.3, y: 0.2, width: 0.4, height: 0.5))
+    check(abs(p.x - 0.4) < 1e-12 && abs(p.y - 0.575) < 1e-12, "Vision face-relative geometry maps into image coordinates")
+    let grid = CalibrationQuality.calibrationGrid
+    let order = ExperimentalCalibration.nestedOrder(grid)
+    check(order.count == 50 && Set(order).count == 50, "nested calibration visits all targets exactly once")
+    check(grid[order[0]] == Point(0.15, 0.20) && grid[order[5]] == Point(0.50, 0.18), "nested calibration starts with outer geometry and neutral")
+    let rows = grid.map { p in ExperimentalCalibration.Row([1, 0.001 * p.x, 1000 * p.y, 0], p) }
+    let model = ExperimentalCalibration.fit(rows, lambda: 1e-8)
+    let estimate = model?.predict([1, 0.00032, 710, 0])
+    check(estimate != nil && estimate!.distance(Point(0.32, 0.71)) < 1e-6, "scaled QR fits unequal feature scales without normal equations")
+    check(model?.columns == [1,2], "scaled QR drops constant columns")
+    check(model?.predict([1, .nan, 1, 0]) == nil, "scaled QR rejects non-finite inference")
+    var contaminated = rows
+    contaminated[0] = .init(rows[0].features, Point(10, -10), weight: 0)
+    let robust = ExperimentalCalibration.fit(contaminated, lambda: 1e-8, huberDelta: 0.02)
+    check((robust?.predict([1, 0.00032, 710, 0])?.distance(Point(0.32,0.71)) ?? 1) < 1e-6, "scaled QR IRLS preserves zero acquisition weight")
+    let chosen = ExperimentalCalibration.select(Array(rows.prefix(13)), grid: [1e-8, 0.1, 100])
+    check(chosen?.lambda == 1e-8, "QR chooses ridge only from training fixations")
+}
+do {
+    var f = FrameFence()
+    check(f.accepts(captureTime: 9), "initial frame fence accepts a finite timestamp")
+    f.advance(at: 10)
+    check(!f.accepts(captureTime: 9.99) && f.accepts(captureTime: 10), "old-generation observation cannot enter a new target")
+    f.advance(at: 8)
+    check(f.generation == 1 && !f.accepts(captureTime: 9), "frame generation cannot move backwards")
+    check(!f.accepts(captureTime: .nan), "non-finite capture timestamp rejected")
+}
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

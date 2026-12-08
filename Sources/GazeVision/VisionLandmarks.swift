@@ -103,10 +103,11 @@ public enum VisionLandmarks {
             // pupil/eye ratios (features 1-4) is wrong — those are ratios, and they move when
             // the gaze moves while the face stays still.
             let box = face.boundingBox
+            // Vision points are face-relative, not image-relative.
             let eyeLandmarks = EyeGeometry(
-                leftEye: (face.landmarks?.leftEye?.normalizedPoints ?? []).map { CGPoint(x: $0.x, y: $0.y) },
-                rightEye: (face.landmarks?.rightEye?.normalizedPoints ?? []).map { CGPoint(x: $0.x, y: $0.y) },
-                faceBox: CGRect(x: box.origin.x, y: box.origin.y, width: box.size.width, height: box.size.height))
+                leftEye: le.normalizedPoints.map { EyeGeometry.imagePoint($0, in: box) },
+                rightEye: re.normalizedPoints.map { EyeGeometry.imagePoint($0, in: box) },
+                faceBox: box, orientation: orientation)
             return Observation(f, time: time, quality: Double(face.confidence),
                                eyeGeometry: eyeLandmarks, poseAvailable: poseAvailable)
         } catch { return nil }

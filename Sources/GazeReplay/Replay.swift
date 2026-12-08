@@ -65,15 +65,35 @@ struct Replay {
         return nil
     }
 
+    private static func summarizeExperiment(size: Int, name: String, lambda: Double,
+        validation: [(Fixation, Measurements)], predict: ([Double]) -> Point?) {
+        var errors: [Double] = [], jitters: [Double] = [], valid = 0, total = 0
+        for (f, m) in validation {
+            total += m.frames
+            let points = m.samples.compactMap { predict($0.features) }
+            valid += points.count
+            guard points.count >= 12 else { return }
+            let mean = Point(points.map(\.x).reduce(0,+) / Double(points.count),
+                             points.map(\.y).reduce(0,+) / Double(points.count))
+            errors.append(mean.distance(f.target)); jitters.append(fixationSpread(points))
+        }
+        guard !errors.isEmpty else { return }
+        let rmse = sqrt(errors.reduce(0.0) { $0 + $1*$1 } / Double(errors.count))
+        print(String(format: "%d,%@,%.6g,%.6f,%.6f,%.6f,%d,%d", size, name, lambda,
+                     rmse, errors.max()!, jitters.max()!, valid, total))
+    }
+
     private static func run() async throws {
         let args = CommandLine.arguments
-        let usage = "Usage: gaze-replay VIDEO.mov FIXATIONS.json [--compare-ridge] [--compare-pose-ridge] [--compare-filter] [--iris-runtime DIRECTORY]"
+        let usage = "Usage: gaze-replay VIDEO.mov FIXATIONS.json [--compare-ridge] [--compare-pose-ridge] [--compare-filter] [--iris-runtime DIRECTORY] [--vision-pose] [--vision-refined] [--experiment] [--frames-jsonl PATH]"
         if args.dropFirst().first == "--help" { print(usage); return }
         try require(args.count >= 3, usage)
         var compareRidge = false
         var comparePoseRidge = false
         var compareFilter = false
         var runtime: URL?
+        var pose = false, refined = false, experiment = false
+        var framesFile: URL?
         var argument = 3
         while argument < args.count {
             switch args[argument] {
@@ -83,6 +103,13 @@ struct Replay {
                 comparePoseRidge = true
             case "--compare-filter":
                 compareFilter = true
+            case "--vision-pose": pose = true
+            case "--vision-refined": refined = true
+            case "--experiment": experiment = true
+            case "--frames-jsonl":
+                try require(argument + 1 < args.count, usage)
+                argument += 1
+                framesFile = URL(fileURLWithPath: args[argument])
             case "--iris-runtime":
                 try require(argument + 1 < args.count, usage)
                 argument += 1
@@ -119,8 +146,12 @@ struct Replay {
         }
 
         try require(runtime == nil || orientation == .up, "The iris runtime requires upright video.")
+        try require(!refined || orientation == .up, "Refinement requires upright video.")
+        try require(runtime == nil || (!pose && !refined), "Vision flags cannot be combined with MediaPipe.")
+        let frameWriter = try framesFile.map { try ReplayFrameWriter(url: $0) }
+        defer { try? frameWriter?.close() }
         let iris = try runtime.map { try IrisLandmarks(runtimeDirectory: $0) }
-        print("Tracker: \(iris == nil ? "Apple Vision" : "native MediaPipe iris")")
+        print("Tracker: \(iris == nil ? "Apple Vision pose=\(pose) refined=\(refined)" : "native MediaPipe iris")")
 
         let asset = AVURLAsset(url: movie)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
@@ -140,7 +171,9 @@ struct Replay {
         var index = 0
         var origin: Double?
         var durations: [Double] = []
+        var frameID = 0
         while let sample = output.copyNextSampleBuffer() {
+            defer { frameID += 1 }
             let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
             guard pts.isFinite else { continue }
             if origin == nil { origin = pts }
@@ -154,10 +187,18 @@ struct Replay {
             let started = ProcessInfo.processInfo.systemUptime
             let observation: Observation?
             if let iris { observation = try iris.observation(in: buffer, time: time) }
-            else { observation = VisionLandmarks.observation(in: buffer, orientation: orientation, time: time) }
+            else if let coarse = VisionLandmarks.observation(in: buffer, orientation: orientation, time: time,
+                                                              poseFromRectangles: pose) {
+                observation = refined ? RefinedLandmarks.refine(face: coarse, in: buffer, time: time).observation : coarse
+            } else { observation = nil }
             if annotated {
-                durations.append(ProcessInfo.processInfo.systemUptime - started)
+                let ms = (ProcessInfo.processInfo.systemUptime - started) * 1000
+                durations.append(ms / 1000)
                 if let observation { measurements[index].samples.append(observation) }
+                try frameWriter?.append(.init(frame: frameID, time: time, fixation: index,
+                    phase: intervals[index].phase.rawValue, x: intervals[index].x, y: intervals[index].y,
+                    processingMS: ms, features: observation?.features, quality: observation?.quality,
+                    poseMeasured: observation?.poseAvailable))
             }
         }
         if reader.status == .failed {
@@ -226,6 +267,31 @@ struct Replay {
                                  delay.map { String(format: "%.0f", $0) } ?? "timeout"))
                 } else {
                     print(String(format: "Worst fixation RMS spread: %.4f raw, %.4f filtered", worstRaw, worstFiltered))
+                }
+            }
+        }
+        if experiment {
+            // Fixed independent validation set; the sweep is descriptive, not a way to tune on it.
+            let source = fit.map { row in ExperimentalCalibration.Row(row.1.mean!, row.0.target) }
+            let order = ExperimentalCalibration.nestedOrder(source.map(\.target))
+            let sizes = [9, 13, 25, 50].filter { $0 <= source.count }
+            print("experimental_n,model,lambda,rmse,worst,jitter,valid_frames,all_frames")
+            for size in sizes {
+                let selected = order.prefix(size).map { source[$0] }
+                let train = selected.map { ($0.features, $0.target) }
+                var baseline = Calibration()
+                if baseline.fitRobust(train, penaltyShape: FeatureLayout.penalties()) {
+                    summarizeExperiment(size: size, name: "legacy_huber", lambda: baseline.diagnostics?.lambda ?? 0,
+                        validation: validation, predict: baseline.predict)
+                }
+                for (name, columns, huber) in [("qr_eyes", [1,2,3,4,11], nil as Double?),
+                                               ("qr_full", Array(1..<FeatureLayout.count), nil),
+                                               ("qr_huber", Array(1..<FeatureLayout.count), 0.02)] {
+                    if let m = ExperimentalCalibration.select(selected, grid: [0.001, 0.01, 0.1, 1, 10, 100],
+                                                              huberDelta: huber, columns: columns) {
+                        summarizeExperiment(size: size, name: name, lambda: m.lambda,
+                            validation: validation, predict: m.predict)
+                    }
                 }
             }
         }

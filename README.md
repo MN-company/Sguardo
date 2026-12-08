@@ -109,3 +109,7 @@ All’avvio con una calibrazione Vision salvata, Sguardo verifica due punti prim
 La diagnostica a schermo non salva log. Per registrare un problema, attiva **Webcam → Salva diagnostica in questa sessione**. Ogni registrazione crea un file locale fino a 2 MB in `~/Library/Logs/Sguardo`, con tempi, coordinate stimate e indicatori di calibrazione. Non include video o testo composto. Disattivare il menu interrompe la scrittura. I file precedenti restano disponibili.
 
 `swift run -c release gaze-bench --e2e` genera [il benchmark sintetico di selezione](reports/benchmark-e2e.csv). Ogni parola conta solo se tutte le selezioni previste riescono. Il test interrompe la frase al primo errore o timeout. Usa le soglie probabilistiche della tastiera, con incertezza e durata della fissazione fissate per scenario e gruppi T9 sintetici. Il flusso reale dell'app è verificato separatamente da `scripts/check-composition.sh`.
+
+### Laboratorio comparativo EXP-003 (locale, facoltativo)
+
+Il branch di sviluppo contiene un registratore sperimentale separato, replay paired, regressione QR e confronto di calibrazione 9/13/25/50 punti, oltre al backend neurale offline Saccade.js. Non sono nuovi default di produzione. Leggere [EXP-003](docs/experiments/EXP-003-research.md) prima di acquisire dati. I video e le feature personali non devono essere committati o caricati.

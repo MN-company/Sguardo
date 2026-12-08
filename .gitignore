@@ -34,3 +34,11 @@ __pycache__/
 # Local logs and exported test reports: machine specific, never part of the source.
 *.jsonl
 guided-test.csv
+# Research recordings and derived personal gaze data never belong in Git.
+*.mov
+*.mp4
+*.onnx
+*.mlpackage/
+*.mlmodelc/
+research-sessions/
+ResearchSessions/

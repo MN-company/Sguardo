@@ -14,6 +14,7 @@ extension Model {
 
     /// Reads the frontmost window in the background and prepares up to three proposals.
     func beginScreenReply() {
+        guard !shadow else { status = "Shadow: lettura dello schermo disabilitata."; return }
         guard !demo else {
             status = "La lettura dello schermo richiede la webcam e i permessi."
             return

@@ -7,7 +7,8 @@ let package = Package(
     products: [
         .executable(name: "Sguardo", targets: ["Sguardo"]),
         .executable(name: "gaze-bench", targets: ["GazeBench"]),
-        .executable(name: "gaze-replay", targets: ["GazeReplay"])
+        .executable(name: "gaze-replay", targets: ["GazeReplay"]),
+        .executable(name: "gaze-record", targets: ["GazeRecord"])
     ],
     targets: [
         .target(name: "GazeCore"),
@@ -16,6 +17,7 @@ let package = Package(
         .executableTarget(name: "Sguardo", dependencies: ["GazeCore", "GazeVision"]),
         .executableTarget(name: "GazeBench", dependencies: ["GazeCore"]),
         .executableTarget(name: "GazeReplay", dependencies: ["GazeCore", "GazeVision"]),
+        .executableTarget(name: "GazeRecord", dependencies: ["GazeCore"]),
         .testTarget(name: "GazeCoreTests", dependencies: ["GazeCore"])
     ],
     swiftLanguageModes: [.v5]

@@ -25,6 +25,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private(set) var lastRefinement = false
     private let arguments: [String]
     private let preferredRuntime: URL?
+    private let preferredHeight: Int
 
     /// Where the experimental runtime lives. Inside the bundle first (that is what a user
     /// actually has installed), then next to the project for a `swift run` session.
@@ -44,6 +45,9 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         self.arguments = arguments
+        if let i = arguments.firstIndex(of: "--capture-size"), arguments.indices.contains(i+1),
+           let h = Int(arguments[i+1]), [480,720,1080].contains(h) { preferredHeight = h }
+        else { preferredHeight = 720 }
         preferredRuntime = Bundle.main.bundleIdentifier == "local.sguardo.prototype"
             && UserDefaults.standard.bool(forKey: Self.irisPreferenceKey) ? Self.installedRuntime : nil
         super.init()
@@ -53,7 +57,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     @MainActor var calibrationProfile: CalibrationStore.Profile? {
         guard Bundle.main.bundleIdentifier == "local.sguardo.prototype",
-              !arguments.contains("--iris-runtime") else { return nil }
+              !arguments.contains("--iris-runtime"), !arguments.contains("--capture-size") else { return nil }
         return usesExperimentalIris ? .mediaPipe : .vision
     }
 
@@ -208,8 +212,9 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // at 1280x720, 22-65 ms at 1920x1080. A 30 fps budget is 33 ms, so 1080p leaves no
         // room for the refinement pass, while 720p doubles the pixels on the iris (eye width
         // ~110 px at VGA, ~220 at 720p) and still fits with margin.
-        if session.canSetSessionPreset(.hd1280x720) {
-            session.sessionPreset = .hd1280x720
+        let wanted: AVCaptureSession.Preset = preferredHeight == 1080 ? .hd1920x1080 : (preferredHeight == 480 ? .vga640x480 : .hd1280x720)
+        if session.canSetSessionPreset(wanted) {
+            session.sessionPreset = wanted
         } else if session.canSetSessionPreset(.vga640x480) {
             session.sessionPreset = .vga640x480
         }
@@ -235,12 +240,13 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// 30 fps. The first frame logs the dimensions that actually arrive, so a device or macOS
     /// update that changes the negotiation says so instead of drifting silently.
     func pinPreferredFormat(_ device: AVCaptureDevice) {
-        guard !usesExperimentalIris else { return }
+        let preferredWidth = preferredHeight == 1080 ? 1920 : (preferredHeight == 480 ? 640 : 1280)
         guard let hd = device.formats.first(where: {
             let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
-            return d.width == 1280 && d.height == 720
+            return d.width == Int32(preferredWidth) && d.height == Int32(preferredHeight) &&
+                $0.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
         }) else {
-            DiagnosticLog.shared.warning(.camera, "format_pin_missing", ["resolution": "preset fallback"])
+            DiagnosticLog.shared.warning(.camera, "format_pin_missing", ["requested_height": preferredHeight, "resolution": "preset fallback"])
             return
         }
         do {
@@ -306,6 +312,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             DiagnosticLog.shared.info(.camera, "stream_started", [
                 "width": CVPixelBufferGetWidth(buffer),
                 "height": CVPixelBufferGetHeight(buffer),
+                "requested_height": preferredHeight,
                 "age_ms": (age * 1000).rounded(),
                 "tracker": usesExperimentalIris ? "mediapipe" : "vision"
             ])
