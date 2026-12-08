@@ -351,14 +351,26 @@ def run(datasets):
                                       'ridge': {'cv_rmse': err, 'lambda': lam, **spatial_predictions(ridge,err)},
                                       'kernel_ridge': {'cv_rmse': kerr, 'length': length, 'lambda': penalty, **spatial_predictions(kernel,kerr)}})
                 if mode == "geometric":
-                    experts.setdefault((mode, n), []).append((pred, cv))
+                    experts.setdefault((mode, n), []).append((name, pred, cv))
     mixtures = []; adaptive_mixtures = []
     for (mode, n), members in experts.items():
         if len(members) < 2: continue
-        pred = {k: fuse([(p.get(k), w) for p, w in members]) for k, r in ref.items() if r['phase'] == 'validation'}
+        pred = {k: fuse([(p.get(k), w) for _, p, w in members]) for k, r in ref.items() if r['phase'] == 'validation'}
         mixtures.append({'n': n, 'order': mode, 'experts': len(members), **score(ref, pred)})
-        adaptive = {k: adaptive_fuse([(p.get(k), w) for p, w in members]) for k, r in ref.items() if r['phase'] == 'validation'}
-        adaptive_mixtures.append({'n': n, 'order': mode, 'experts': len(members), **score(ref, adaptive),
+        # Do not let multiple configurations of the same upstream tracker vote
+        # as if independent. Pick one representative per family on training CV only.
+        families = {}
+        for name, p, w in sorted(members, key=lambda member: (-member[2], member[0])):
+            family = 'vision' if name in ('vision','vision_pose','vision_refined') else name
+            families.setdefault(family, (name,p,w))
+        if len(families) < 2:
+            adaptive_mixtures.append({'n':n, 'order':mode, 'error':'Fewer than two tracker families'})
+            continue
+        selected = list(families.values())
+        adaptive = {k: adaptive_fuse([(p.get(k), w) for _, p, w in selected]) for k, r in ref.items() if r['phase'] == 'validation'}
+        adaptive_mixtures.append({'n': n, 'order': mode, 'experts': len(selected),
+                                  'selected_experts': [name for name,_,_ in selected],
+                                  **score(ref, adaptive),
                                   'bounded_bayesian': score(ref, adaptive, BoundedBayesianDecoder)})
     return {'schema': 1, 'note': 'Experimental 4-key classifier; scores are not calibrated probabilities. Dwell is isolated-fixation simulation, not measured typing. Adaptive ordering is retrospective. No promotion without independent session.', 'trackers': results, 'agreement_mixtures': mixtures, 'adaptive_mixtures': adaptive_mixtures}
 
