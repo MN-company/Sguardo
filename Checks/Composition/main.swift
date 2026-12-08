@@ -633,11 +633,14 @@ private func checkSimulatedGaze(_ model: Model) {
     model.page = "root"
     model.setForeground(true)
     hold(neutral, frames: 60)
-    let rootTile = center(0)
+    guard let writeIndex = model.tiles.firstIndex(where: { $0.title == "Scrivi" }) else {
+        preconditionFailure("Root must expose the Scrivi tile")
+    }
+    let rootTile = center(writeIndex)
     let startedAt = time
     hold(rootTile, frames: 200)
     precondition(model.page != "root",
-                 "returning to Scrivi after a word must not hang")
+                 "returning to Scrivi after a word must not hang (\(model.status))")
     precondition(time - startedAt < 9.0,
                  "the trip to the next page took \(time - startedAt) s")
 
