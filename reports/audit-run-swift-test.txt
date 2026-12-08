@@ -1,0 +1,19 @@
+# swift test — 2026-12-08T13:21:38Z
+[0/1] Planning build
+Building for debugging...
+[0/9] Write swift-version--1AB21518FC5DEDBE.txt
+error: emit-module command failed with exit code 1 (use -v to see invocation)
+[2/5] Emitting module GazeCoreTests
+/Users/mnbrain/Developer/Sguardo/Tests/GazeCoreTests/CoreTests.swift:1:8: error: no such module 'XCTest'
+ 1 | import XCTest
+   |        `- error: no such module 'XCTest'
+ 2 | @testable import GazeCore
+ 3 | final class CoreTests: XCTestCase {
+[3/5] Compiling GazeCoreTests CoreTests.swift
+/Users/mnbrain/Developer/Sguardo/Tests/GazeCoreTests/CoreTests.swift:1:8: error: no such module 'XCTest'
+ 1 | import XCTest
+   |        `- error: no such module 'XCTest'
+ 2 | @testable import GazeCore
+ 3 | final class CoreTests: XCTestCase {
+error: fatalError
+test exit: 1

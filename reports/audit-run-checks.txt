@@ -1,0 +1,388 @@
+# Audit run — 2026-12-08T13:20:32Z — HEAD 049fd051d5aae21726010b7f3946dae65ecec845
+## swift build
+[0/1] Planning build
+Building for debugging...
+[0/7] Write swift-version--1AB21518FC5DEDBE.txt
+Build complete! (0.19s)
+build exit: 0
+## scripts/check.sh
+Checks/main.swift:2070:26: warning: immutable value 'after' was never used; consider replacing with '_' or removing it [#no-usage]
+2068 | // scale with the error being corrected, or a low-accuracy model is never allowed to improve.
+2069 | do {
+2070 |     let before = 0.1503, after = 0.1331, worst = 0.0126
+     |                          `- warning: immutable value 'after' was never used; consider replacing with '_' or removing it [#no-usage]
+2071 |     let tolerance = max(ResidualFieldDecision.maximumRegressionFloor,
+2072 |                         before * ResidualFieldDecision.maximumRegressionShare)
+Checks/activity/main.swift:145:13: warning: result of call to 'enter' is unused [#no-usage]
+143 |     var machine = ActivityMachine(activity: .calibrating(.grid(point: 7, total: 50)))
+144 |     machine.pauseCalibration()
+145 |     machine.enter(.grid(point: 20, total: 50))   // must be refused while paused
+    |             `- warning: result of call to 'enter' is unused [#no-usage]
+146 |     check(machine.pausedStage == .grid(point: 7, total: 50),
+147 |           "a stage change while paused is refused, and the pause keeps its stage")
+
+Checks/activity/main.swift:268:13: warning: variable 'machine' was never mutated; consider changing to 'let' constant
+266 |     ]
+267 |     for (state, name) in pairs {
+268 |         var machine = ActivityMachine(mapping: state)
+    |             `- warning: variable 'machine' was never mutated; consider changing to 'let' constant
+269 |         check(String(describing: machine.mapping) == String(describing: state),
+270 |               "the machine keeps \(name)")
+
+Checks/activity/main.swift:376:9: warning: variable 'idle' was never mutated; consider changing to 'let' constant
+374 | 
+375 | do {
+376 |     var idle = ActivityMachine(mapping: .ready)
+    |         `- warning: variable 'idle' was never mutated; consider changing to 'let' constant
+377 |     check(!idle.shouldRestartForGeometry(samplesCollected: true, sinceLastRestart: 60),
+378 |           "dragging the window never starts a calibration")
+
+Checks/activity/main.swift:380:9: warning: variable 'running' was never mutated; consider changing to 'let' constant
+378 |           "dragging the window never starts a calibration")
+379 |     // And dragging it mid-calibration restarts once, not in a loop.
+380 |     var running = ActivityMachine(activity: .calibrating(.grid(point: 5, total: 50)),
+    |         `- warning: variable 'running' was never mutated; consider changing to 'let' constant
+381 |                                   mapping: .unavailable)
+382 |     check(running.shouldRestartForGeometry(samplesCollected: true, sinceLastRestart: 60),
+116 activity-machine checks passed, including 4000 random walks
+PASS: calibration fit
+PASS: independent affine target
+PASS: reject NaN
+PASS: reject dimension mismatch
+PASS: reject empty calibration
+PASS: startup requires neutral release
+PASS: one activation without repeat
+PASS: uncertain gap cannot unlock next page
+PASS: neutral release enables next activation
+PASS: dropout reset requires neutral again
+PASS: dwell in progress before a camera stall
+PASS: missing frames cannot complete dwell before the UI watchdog fires
+PASS: uncertain frames do not count toward activation
+PASS: clear fixation resumes after a brief flicker
+PASS: symmetric ambiguity
+PASS: confident interior
+PASS: probabilistic T9 decoding
+PASS: local contextual ranking
+PASS: local semantic association
+PASS: filter reduces alternating jitter
+PASS: filter does not claim bias correction
+PASS: a 6.7% fixation is refused by the old 3% constant (the bug)
+PASS: the same fixation is accepted when the gate comes from the profile
+PASS: the trimmed centre survives two bad frames (spread 0.041)
+PASS: a fixation that does not hold still is refused even with the wide gate
+PASS: an absurd gate is clamped to 12%, not trusted (spread 0.154)
+PASS: an absurdly tight gate is clamped up to the instrument floor
+PASS: two stable anchors recover a known translation
+PASS: inconsistent second anchor rejects correction
+PASS: unstable fixation rejects correction
+PASS: large offset requires full calibration
+PASS: stable accuracy permits compact layout
+PASS: compact layout requires direct verification of every small key
+PASS: accurate large keys cannot hide an unreachable small key
+PASS: one weak corner overrides good global RMSE
+PASS: unstable neutral fixation prevents selection even with perfect averages
+PASS: missing validation point cannot unlock keyboard
+PASS: no invented completion for incompatible groups
+PASS: invalid probability shape does not crash decoder
+PASS: context handles punctuation and uppercase
+PASS: tracking diagnostics separate rate, rejected pose and late frames
+PASS: tracking diagnostics report usable share and median delay
+PASS: latency p95 exposes a delayed frame hidden by the median
+PASS: stalled stream does not present stale FPS as live
+PASS: held-out eye signal passes the eye control gate
+PASS: good combined RMSE from head motion alone does not unlock eye control
+PASS: slower mode adds dwell without changing uncertainty handling
+PASS: layout override can only make keys larger
+PASS: differential ridge fits 11-feature calibration
+PASS: differential ridge preserves small-amplitude eye signal under head shift
+PASS: expanded local lexicon has no duplicates
+PASS: expanded semantic association ranks dormire after sonno
+PASS: System 1 separates steady centered fixations from fast/uncertain gaze
+PASS: System 1 requires longer neutral dwell during fast upward saccades
+PASS: empty context surfaces quick-start AAC words
+PASS: isolated frame cannot jump cursor
+PASS: consistent move reacquires a new fixation in seven frames
+PASS: small global RMSE cannot hide a missed large key
+PASS: samples inside a key corner still need enough probability to select it
+PASS: second frame cannot jump cursor while the filter warms up
+PASS: out-of-order sample cannot reset the filter
+PASS: filter suppresses wander, not only alternating noise (raw 0.004875338067465761, filtered 0.0007757122284310713)
+PASS: stationary output stays on the true fixation instead of lagging behind the wander
+PASS: filter removes most high-frequency shake (74% removed)
+PASS: consistent saccade reacquires the new fixation within eight frames (took 8)
+PASS: filter reports a settled fixation as stationary
+PASS: stationary tremor measurement is a finite amplitude
+PASS: a perfect fixation reports a small tremor amplitude
+PASS: calm gaze keeps the minimal release nudge
+PASS: tremor raises the release threshold
+PASS: release threshold is capped so it stays reachable
+PASS: border noise does not flip snap between adjacent keys (flips 0)
+PASS: a fixation inside a key captures that key
+PASS: a deliberate move to another key re-targets the snap
+PASS: snap pulls a gaze near the key centre towards it
+PASS: snap captures the key under the gaze
+PASS: snap follows the geometry across a layout change instead of the old index
+PASS: after a release a different key needs its own capture, not the previous hold
+PASS: gazes crossing compact-layout gaps still capture a key
+PASS: robust fit selects a ridge strength
+PASS: robust fit stays accurate on clean data (RMSE 0.005833470503091663)
+PASS: robust fit resists one gross outlier (0.009990470028858696 vs plain 0.08614765369227512)
+PASS: robust fit reports the contaminated fixation as an outlier
+PASS: robust fit refuses too few fixations
+PASS: sentence context exposes the last committed word
+PASS: sentence assistance predicts the next word from local context (got ["bere"])
+PASS: sentence assistance honours the requested suggestion count
+PASS: partial T9 evidence still reaches the suggestions
+PASS: a single-frame glitch never moves the pointer
+PASS: a two-frame glitch never moves the pointer
+PASS: a three-frame excursion is strongly damped
+PASS: a real half-screen jump arrives within ten frames (7)
+PASS: snap disabled is a pass-through
+PASS: a non-finite ridge strength is refused
+PASS: a non-finite ridge grid is refused
+PASS: predict refuses an overflowing result
+PASS: a parked gaze fires the same key once, not in a loop (1)
+PASS: leaving a key and returning repeats it (2)
+PASS: a calm session keeps the fast dwell
+PASS: fatigue defence never shortens a fixation
+PASS: sustained tremor lengthens fixations (1.449661393367773)
+PASS: sustained tremor is surfaced as a recommendation (rest)
+PASS: the longer fixation is actually applied
+PASS: fatigue scaling is bounded (1.4499999999999988)
+PASS: recovery lowers the scale (1.0 from 1.4499999999999988)
+PASS: clean selections report no misses
+PASS: each correction marks exactly one selection as wrong (0.23076923076923078)
+PASS: a high miss rate is visible to the recommendation layer
+PASS: selection interval is measured (1.0)
+PASS: an older calibration file is still decodable
+PASS: motion check sees no lag when there is none (0 ms)
+PASS: motion check accepts a usable sweep
+PASS: motion check recovers a known 80 ms lag (80 ms)
+PASS: motion check separates a longer lag (150 ms)
+PASS: a truncated sweep is refused instead of guessed
+PASS: residual after removing the lag is small (1.936109044751148e-06)
+PASS: sweep spans the declared endpoints
+PASS: sweep clamps outside its range instead of leaving the board
+PASS: calibration grid has 50 points (50)
+PASS: every calibration point is on the board
+PASS: no duplicated calibration point
+PASS: calibration and verification points are separate (0 overlapping)
+PASS: the magnet still holds region 0 at x=0.535
+PASS: the raw gaze belongs to region 1 (1, margin 0.461817907120821)
+PASS: the snapped point says region 0, by construction
+PASS: the two readings disagree: using the snapped one as evidence is circular
+PASS: gaze direction does not move the eye centre
+PASS: gaze direction does not change the interocular distance
+PASS: moving the head moves the eye centre
+PASS: an observation without geometry reports it
+PASS: empty geometry yields no centre instead of a fake one
+PASS: a healthy 30 s session triggers no repair (0)
+PASS: healthy session reports healthy
+PASS: a single failing probe is not a fault (level healthy)
+PASS: two agreeing probes declare a fault
+PASS: the culprits name what is wrong ([main.HealthMonitor.Probe.latency, main.HealthMonitor.Probe.availability])
+PASS: a camera fault is repaired by retrying the camera first (retryCamera)
+PASS: the planner stops instead of looping (4 actions)
+PASS: the planner escalates through more than one action
+PASS: an exhausted planner stops asking for repairs
+PASS: tremor is answered by retuning the snap, which costs the user nothing
+PASS: recalibration remains reachable as a last resort
+PASS: repairs are ordered least disruptive first
+PASS: degraded mode is the last resort, not the first
+PASS: a sustained fault requests repair
+PASS: a repair immediately after another is refused
+PASS: still refused while the pipeline has not had time to settle
+PASS: no repair in a healthy 60 s session (0)
+PASS: a degraded session recovers (0.12)
+PASS: without repair the fault persists: the recovery is the repair's (0.60)
+PASS: a new word is stored lowercased
+PASS: the same word is not stored twice
+PASS: a word already in the shipped lexicon is not duplicated locally
+PASS: a single letter is not learned as a word
+PASS: text with spaces cannot become a word (it could smuggle a sentence)
+PASS: no non-letter characters can be stored
+PASS: the word list is capped (0)
+PASS: learning cannot shorten a fixation below the floor (0.72)
+PASS: learning cannot lengthen a fixation beyond the ceiling (1.1)
+PASS: non-finite or absurd tremor cannot rewrite the baseline
+PASS: repeated agreements converge on the real offset
+PASS: drift samples are counted (5)
+PASS: an absurd drift is refused instead of dragging the mean
+PASS: a model from a future version is refused
+PASS: an inverted tremor band is refused
+PASS: a model containing free text is refused
+PASS: the stored model holds no landmark data
+PASS: the stored model holds no composed text
+PASS: only aggregate scalars are stored
+PASS: robust fit succeeds with a single Huber pass
+PASS: robust fit succeeds after several Huber passes (the reset that was missing)
+PASS: the multi-pass fit reports a chosen ridge strength
+PASS: the multi-pass fit reports a finite GCV score
+PASS: extra Huber passes do not degrade a clean fit (0.0007068781219914591 vs 0.0007068781219914591)
+PASS: a frozen pointer is refused, not accepted as a good sweep
+PASS: a pointer that follows the target is accepted
+PASS: and its latency is measured (60 ms)
+PASS: a following gaze passes the motion gate
+PASS: the guided test measures the known 60 ms lag (60 ms)
+PASS: the static mean error matches the truth (0.02357142857142882)
+PASS: a good run reports success (Prova superata. Errore medio 2.4%, ritardo 60 ms.)
+PASS: a frozen tracker is refused
+PASS: and the verdict says why (Lo sguardo non ha seguito il bersaglio: il segnale è troppo instabile per giudicare.)
+PASS: the worst target is reported as itself (0.2000000000000003)
+PASS: the verdict points at the fix (Errore alto in almeno un punto: conviene ricalibrare con più luce.)
+PASS: false activations are called out (3 attivazioni durante la lettura: la zona neutra va allargata.)
+PASS: the export is numeric CSV with no composed text
+PASS: the CSV is a header and one row
+PASS: actions per character is computed (4.0)
+PASS: seconds per character is computed
+PASS: an empty stack offers neither action
+PASS: after recording, undo is available
+PASS: undo returns a state from the same page
+PASS: after an undo, continue is offered
+PASS: continue restores exactly where the undo came from
+PASS: continue is offered once, not repeatedly
+PASS: a new action replaces a pending resume
+PASS: the same state is not recorded twice (1)
+PASS: the stack is bounded (20)
+PASS: the two recovery tiles are named honestly
+PASS: with nothing to undo or resume, both tiles are disabled rather than lying
+PASS: the grid is 7x7 plus the neutral strip (50)
+PASS: calibration takes about a minute and a quarter (80 s)
+PASS: 30 samples per point, the number the accuracy estimate assumed
+PASS: expected error is below the physiological drift floor (0.0127 vs 0.026)
+PASS: and comfortably inside the wrong-key cliff (0.0127 vs 0.025)
+PASS: guided targets are far from calibration points, not on them ([0.079, 0.079, 0.079, 0.079, 0.079, 0.079, 0.079])
+PASS: guided targets sit at or beyond the worst case for interpolation
+PASS: the reported duration is the sum of its phases
+PASS: the timed phases take about 43 s before writing
+PASS: the first anchor is offered at once
+PASS: never while the user is writing
+PASS: not immediately after an anchor
+PASS: offered again after the interval
+PASS: the correction reaches the measured offset in one anchor
+PASS: a settled point is fully trusted
+PASS: a point collected while moving is discounted (0.25)
+PASS: the discount has a floor so a high-tremor user is not silenced
+PASS: a non-finite spread is neutral, not a reason to discard
+PASS: a negative spread is treated as clean rather than crashing
+PASS: fit works without collection weights
+PASS: fit works with uniform collection weights
+PASS: a weight array of the wrong length is refused, not silently ignored
+PASS: uniform weights reproduce the unweighted coefficients exactly
+PASS: weighting never makes a contaminated fit worse (0.0075 vs 0.0080)
+PASS: a single confirmation is not enough to change the mapping
+PASS: the pointer is untouched until then
+PASS: 24 agreeing confirmations allow an update
+PASS: a consistent 0.05 shift is accepted
+PASS: the accepted shift is the observed one (0.050000000000000044)
+PASS: the correction is applied to every predicted point
+PASS: a correction that worsens the base mapping is refused
+PASS: three scattered residuals are not agreement
+PASS: agreement builds up
+PASS: an undo clears the agreements instead of using them
+PASS: a shift beyond the drift bound is refused as a broken mapping
+PASS: old observations expire (1 left)
+PASS: a feature vector of the wrong size is refused
+PASS: the two-point check still works
+PASS: the three-point check works
+PASS: the witness does not degrade a clean measurement
+PASS: a disagreeing witness rejects the correction
+PASS: the trimmed centre is unbiased on clean data (0.0)
+PASS: one corrupted frame does not move the centre (0.0015713484026365077)
+PASS: a clean calibration does not invent a correction (guadagno -5.6% sotto la soglia)
+PASS: the surface is bounded, so a refused one cannot move the pointer far
+PASS: a distorted calibration accepts the second stage (guadagno 80% sui punti di verifica)
+PASS: the second stage removes the mapping error (0.0201 -> 0.0041)
+PASS: applying the correction twice does not improve on applying it once
+PASS: a surface with non-finite coefficients is inert
+PASS: an absurd surface cannot move the pointer beyond the clamp
+PASS: a scale change is measured (0.943)
+PASS: similarity beats translation on a scale drift (0.0001 vs 0.0460)
+PASS: a head roll is measured (-3.00 deg)
+PASS: with no drift the transform is identity (scala +0.0% · rotazione -0.0° · spostamento 0.0%)
+PASS: a physically impossible scale is refused, not clamped silently
+PASS: inverting then composing returns the identity
+PASS: a half-second glance does not arm the keyboard
+PASS: a sustained hold arms and activates exactly once (1)
+PASS: a second key is reachable by moving to it (1)
+PASS: arming requires a longer fixation than a normal selection
+PASS: alternating between two keys never arms: the timer restarts
+PASS: the neutral strip still arms without the longer hold
+PASS: the arming activation blocks its own key as usual
+PASS: a different key arms after a reset (the block does not survive it)
+PASS: a long break without leaving the key keeps the block (no accidental repeat)
+PASS: the dwell does not re-lock merely because time passed
+PASS: the recorded degenerate mapping is detected (0.315, limit 0.30)
+PASS: and the guard refuses it
+PASS: a healthy calibration passes the guard (0.108 <= 0.30)
+PASS: the eye basis is mean and difference
+PASS: orthogonalising leaves the intercept, the pose block and the eyelid alone
+PASS: the two bases predict the same point (0.0000)
+PASS: a clean circular pass is measured (Ritardo 0 ms · ampiezza 100% · fase +0°)
+PASS: unity gain is measured (0.999)
+PASS: no invented delay (0 ms)
+PASS: a delayed pass is measured
+PASS: an 80 ms delay is measured as 80 ms
+PASS: an under-shooting pass is measured
+PASS: a 12% under-shoot is measured as 88%
+PASS: a frozen pointer is not a valid pursuit
+PASS: a pursuit with too few samples is refused
+PASS: a clean saccade pass is measured (Ritardo 0 ms · nella norma)
+PASS: no invented latency (0 ms)
+PASS: a 33 ms delay is measured at all
+PASS: a 33 ms delay is measured as 32 ms
+PASS: a 67 ms delay is measured at all
+PASS: a 67 ms delay is measured as 67 ms
+PASS: a 100 ms delay is measured at all
+PASS: a 100 ms delay is measured as 99 ms
+PASS: a 133 ms delay is measured at all
+PASS: a 133 ms delay is measured as 132 ms
+PASS: a 133 ms delay is not inflated by an eye model (132 ms)
+PASS: a frozen pointer is refused by the saccade pass
+PASS: a saccade pass with too few frames is refused
+PASS: the pass covers both axes across most of the screen
+PASS: the pass includes a diagonal leg
+PASS: the pass stays under twelve seconds (10 s)
+PASS: an 11% gain is not refused over a 0.013 wobble (tolerance 0.0225)
+PASS: a very accurate model keeps the absolute floor
+PASS: the floor is not so small that any wobble passes
+PASS: an observation built without a pose reports it as unavailable
+PASS: an observation built with a measured pose reports it as available
+PASS: a measured pose of exactly zero is a measurement, not a placeholder
+PASS: an unmeasured pose is never treated as a measurement, whatever its values
+PASS: a non-zero measured pose is measured
+PASS: pose values without an availability flag are not trusted as a measurement
+307 checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included
+Checks/activity/main.swift:145:13: warning: result of call to 'enter' is unused [#no-usage]
+143 |     var machine = ActivityMachine(activity: .calibrating(.grid(point: 7, total: 50)))
+144 |     machine.pauseCalibration()
+145 |     machine.enter(.grid(point: 20, total: 50))   // must be refused while paused
+    |             `- warning: result of call to 'enter' is unused [#no-usage]
+146 |     check(machine.pausedStage == .grid(point: 7, total: 50),
+147 |           "a stage change while paused is refused, and the pause keeps its stage")
+
+Checks/activity/main.swift:268:13: warning: variable 'machine' was never mutated; consider changing to 'let' constant
+266 |     ]
+267 |     for (state, name) in pairs {
+268 |         var machine = ActivityMachine(mapping: state)
+    |             `- warning: variable 'machine' was never mutated; consider changing to 'let' constant
+269 |         check(String(describing: machine.mapping) == String(describing: state),
+270 |               "the machine keeps \(name)")
+
+Checks/activity/main.swift:376:9: warning: variable 'idle' was never mutated; consider changing to 'let' constant
+374 | 
+375 | do {
+376 |     var idle = ActivityMachine(mapping: .ready)
+    |         `- warning: variable 'idle' was never mutated; consider changing to 'let' constant
+377 |     check(!idle.shouldRestartForGeometry(samplesCollected: true, sinceLastRestart: 60),
+378 |           "dragging the window never starts a calibration")
+
+Checks/activity/main.swift:380:9: warning: variable 'running' was never mutated; consider changing to 'let' constant
+378 |           "dragging the window never starts a calibration")
+379 |     // And dragging it mid-calibration restarts once, not in a loop.
+380 |     var running = ActivityMachine(activity: .calibrating(.grid(point: 5, total: 50)),
+    |         `- warning: variable 'running' was never mutated; consider changing to 'let' constant
+381 |                                   mapping: .unavailable)
+382 |     check(running.shouldRestartForGeometry(samplesCollected: true, sinceLastRestart: 60),
+116 activity-machine checks passed, including 4000 random walks
+check exit: 0

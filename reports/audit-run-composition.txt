@@ -1,0 +1,18 @@
+# check-composition.sh — 2026-12-08T13:21:16Z
+Sources/Sguardo/Model.swift:1023:36: warning: result of call to 'update(_:time:)' is unused [#no-usage]
+1021 |         // deadline running would end the calibration while the user had their eyes closed.
+1022 |         if calibrationPaused {
+1023 |             if let o { driftFilter.update(Point(0.5, 0.5), time: o.time) }
+     |                                    `- warning: result of call to 'update(_:time:)' is unused [#no-usage]
+1024 |             return
+1025 |         }
+Sources/Sguardo/CalibrationFlow.swift:322:16: warning: value 'correction' was defined but never used; consider replacing with boolean test [#no-usage]
+320 |         resetTracking()
+321 |         // Leave the drift stage through the machine, which states what the mapping is worth.
+322 |         if let correction {
+    |                `- warning: value 'correction' was defined but never used; consider replacing with boolean test [#no-usage]
+323 |             finishDriftActivity(success: true)
+324 |         } else if checkingSavedCalibration, driftAttempts < 2 {
+PASS: gruppi T9, spazio protetto, conferma parola, annulla, lettere consecutive, maiuscole e minuscole, pausa e inserimento bloccato in demo, conservazione della bozza dopo perdita del segnale layout compatto e reset in secondo piano e recupero dei gruppi dopo il fallback letterale e regolazione dei tasti grandi
+PASS: contextual completion filter, health wiring stays out of a healthy session; synthetic gaze completes calibration, selects the layout, composes ciao, gates dropout/pose and recovers a known drift; external insertion requires explicit destination; head-only calibration stays disabled; saved calibration is rechecked
+composition exit: 0
