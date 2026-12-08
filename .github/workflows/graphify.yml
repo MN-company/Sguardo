@@ -1,0 +1,47 @@
+name: Graphify architecture
+on:
+  push:
+    branches: [chatgpt/development, main]
+    paths:
+      - 'Sources/**'
+      - 'scripts/research/**'
+      - 'Package.swift'
+      - '.github/workflows/graphify.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: graphify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GRAPHIFY_BACKEND: none
+      GRAPHIFY_QUERY_LOG_DISABLE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Graphify
+        run: python -m pip install 'graphifyy==0.9.128'
+      - name: Extract source graph without external AI
+        run: |
+          graphify extract . --code-only --exclude 'Sources/CMediaPipe/vendor/**'
+          test -s graphify-out/graph.json
+          test -s graphify-out/GRAPH_REPORT.md
+          cat graphify-out/GRAPH_REPORT.md
+      - name: Upload graph
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphify-${{ github.sha }}
+          path: |
+            graphify-out/graph.json
+            graphify-out/GRAPH_REPORT.md
+            graphify-out/graph.html
+          retention-days: 7
+          if-no-files-found: error
