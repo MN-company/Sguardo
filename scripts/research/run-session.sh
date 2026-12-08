@@ -38,6 +38,15 @@ if [[ -n "${SG_BLAZE_ROOT:-}" ]]; then
         "$SESSION/session.mov" "$SESSION/fixations.json" --upstream "$SG_BLAZE_ROOT" --out "$OUT/blazegaze.jsonl"
     DATASETS+=("blazegaze=$OUT/blazegaze.jsonl")
 fi
+# Core ML is optional and must be compared on the identical original tensors.
+if [[ -n "${SG_COREML_MODEL:-}" ]]; then
+    "${SG_BLAZE_PYTHON:?Set SG_BLAZE_PYTHON}" scripts/research/blazegaze_replay.py \
+        "$SESSION/session.mov" "$SESSION/fixations.json" --upstream "${SG_BLAZE_ROOT:?Set SG_BLAZE_ROOT}" \
+        --coreml-model "$SG_COREML_MODEL" --parity-out "$OUT/coreml-parity.json" --out "$OUT/coreml.jsonl"
+    # Keras and Core ML are the same expert: use them for parity, never as
+    # two independent votes in the mixture. Keep the native export separate.
+    echo "Core ML parity and timings: $OUT/coreml-parity.json"
+fi
 [[ ${#DATASETS[@]} -ge 2 ]] || { echo 'Fewer than two completed tracker exports'; exit 2; }
 "$PYTHON" scripts/research/paired_eval.py "${DATASETS[@]}" --out "$OUT/summary.json" --mlp --direct
 "$PYTHON" scripts/research/neural_decisions.py "${DATASETS[@]}" --out "$OUT/decisions.json"
