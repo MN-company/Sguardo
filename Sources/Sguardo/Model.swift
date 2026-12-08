@@ -40,7 +40,99 @@ struct Tile: Identifiable {
     /// True when automatic camera recovery gave up: the System page then shows a retry tile
     /// the gaze can actually reach, instead of a menu item that needs a mouse.
     @Published var showRetryTile = false
-    @Published var calibrating = true
+
+    /// The single authority on what the app is doing.
+    ///
+    /// Every boolean that used to describe the flow separately is now a *derived read* of this
+    /// one value. They remain as computed properties so call sites keep working, but none can be
+    /// set independently — which is what made "paused and moving at the same time" reachable, and
+    /// then real. See `ActivityMachine`.
+    @Published private(set) var machine = ActivityMachine(mapping: .unavailable)
+
+    /// True while any calibration stage runs.
+    var calibrating: Bool { machine.activity.isCalibration }
+    /// The user asked for a break inside a calibration.
+    var calibrationPaused: Bool { machine.isPaused }
+    /// The saccade pass is running.
+    var pursuitActive: Bool {
+        if case .calibrating(.moving) = machine.activity { return true }
+        return false
+    }
+    /// The standalone moving-target diagnostic is running.
+    var motionActive: Bool {
+        if case .motionCheck = machine.activity { return true }
+        return false
+    }
+    /// The guided test is running.
+    var guidedActive: Bool {
+        if case .guidedTest = machine.activity { return true }
+        return false
+    }
+    /// The stage of the calibration in progress, for the status line.
+    var calibrationStage: Activity.CalibrationStage? { machine.activity.stage }
+    /// May the keyboard fire a key? One question, one place.
+    var selectionAllowed: Bool { machine.allowsSelection }
+
+    // MARK: - Transitions
+    //
+    // Every flow starts and ends through one of these. The flows used to set two flags by hand
+    // (`motionActive = true; calibrating = true`), which is precisely how they could disagree.
+
+    /// Starts a calibration, including the initial one. Refused while any flow owns the camera.
+    @discardableResult
+    func beginActivityCalibration() -> Bool {
+        let started = machine.startCalibration()
+        if !started {
+            DiagnosticLog.shared.info(.calibration, "activity_refused", [
+                "requested": "calibration", "current": machine.activity.label
+            ])
+        }
+        return started
+    }
+
+    /// Enters a calibration stage, if a calibration is genuinely running.
+    @discardableResult
+    func enterCalibrationStage(_ stage: Activity.CalibrationStage) -> Bool {
+        machine.enter(stage)
+    }
+
+    /// Ends the calibration and states what the mapping is worth.
+    func endCalibrationActivity(savedMappingAvailable: Bool) {
+        machine.endCalibration(savedMappingAvailable: savedMappingAvailable)
+        syncMappingFromMachine()
+    }
+
+    /// The calibration succeeded.
+    func finishCalibrationActivity() {
+        machine.finishCalibration()
+        syncMappingFromMachine()
+    }
+
+    @discardableResult
+    func beginMotionActivity() -> Bool { machine.startMotionCheck() }
+    @discardableResult
+    func beginGuidedActivity() -> Bool { machine.startGuidedTest() }
+    func endActivity() { machine.endFlow() }
+
+    /// Pauses or resumes a calibration; returns the stage to rebuild on resume.
+    func pauseCalibrationActivity() -> Bool { machine.pauseCalibration() }
+    func resumeCalibrationActivity() -> Activity.CalibrationStage? { machine.resumeCalibration() }
+
+    /// Keeps `readiness`, the legacy view of the mapping, in step with the machine.
+    private func syncMappingFromMachine() {
+        switch machine.mapping {
+        case .ready: readiness = .ready
+        case .unverified: readiness = .verifyingSaved
+        case .unavailable: readiness = .needsCalibration
+        }
+    }
+
+    /// Sets the mapping's worth from the machine's side, so `readiness` never drifts from it.
+    func setMappingState(_ state: MappingState) {
+        machine.setMapping(state)
+        syncMappingFromMachine()
+    }
+
     @Published var target = Point(0.15, 0.2)
     @Published var calibrationMessage = "Guarda il punto. Non muovere intenzionalmente la testa."
     @Published var precision = "Non misurata"
@@ -66,7 +158,6 @@ struct Tile: Identifiable {
     /// Separate from `isPaused`, which belongs to the keyboard: a pause of the *keyboard* must
     /// not exist while calibrating (there is no keyboard), and a pause of a *calibration* must
     /// not leave the keyboard in a state it will resume into later.
-    @Published var calibrationPaused = false
     @Published private(set) var systemOneFast = false
     @Published var elapsed = 0.0
     @Published var calibrationProgress = 0.0
@@ -195,7 +286,6 @@ struct Tile: Identifiable {
     @Published var contextSuggestionEnabled = false
 
     // Guided test state; see GuidedFlow.swift.
-    @Published var guidedActive = false
     /// True when the drift check is due and should be offered on the System page.
     @Published var driftAnchorDue = false
     @Published var guidedReport: GuidedTest.Report?
@@ -238,7 +328,6 @@ struct Tile: Identifiable {
     // Motion check state (see MotionFlow.swift).
     var motionSamples: [(time: Double, target: Point, reported: Point)] = []
     var motionStart: Double?
-    @Published var motionActive = false
     @Published var motionResult: MotionCheck.Result?
     var validation = false
     var retriedValidationRegion: Int?
@@ -275,7 +364,6 @@ struct Tile: Identifiable {
     /// Frames rejected during a drift anchor, by reason, so a failed check can say why.
     var driftRejections: [String: Int] = [:]
     // Moving phase of calibration (see PursuitFlow).
-    @Published var pursuitActive = false
     @Published var pursuitResult: MotionCheck.SaccadeResult?
     @Published var pursuitNote = ""
     var pursuitSamples: [(time: Double, target: Point, reported: Point)] = []
@@ -325,7 +413,6 @@ struct Tile: Identifiable {
         guard !started else { return }
         started = true
         if demo {
-            calibrating = false
             calibration.error = 0.1
             status = "Demo con mouse o tastiera. Webcam e inserimento esterno disattivati."
             return
@@ -400,19 +487,25 @@ struct Tile: Identifiable {
 
     func handleWindowGeometryChange() {
         guard started, !demo else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // The machine decides whether a restart is legal, so the rule lives in one place and is
+        // covered by its own checks instead of by a guard copied into this function.
+        let hasSamples = stageStart != nil || !rows.isEmpty || !firstAnchorSamples.isEmpty
         if calibrating {
-            // Moving before the first sample is harmless. Never mix samples across geometries.
-            guard stageStart != nil || !rows.isEmpty || !firstAnchorSamples.isEmpty else { return }
-            // Nor may a restart restart itself. The white panel a calibration shows is itself a
-            // geometry change, and the log recorded four `begin` events in 700 ms from this
-            // loop: restart → resize → restart. One restart per second is enough for the real
-            // case (a window dragged mid-calibration) and impossible to sustain as a loop.
-            let now = ProcessInfo.processInfo.systemUptime
-            guard now - lastCalibrationRestart > 1.0 else { return }
+            guard machine.shouldRestartForGeometry(samplesCollected: hasSamples,
+                                                   sinceLastRestart: now - lastCalibrationRestart) else {
+                return
+            }
             lastCalibrationRestart = now
             DiagnosticLog.shared.info(.calibration, "restart_geometry", [
-                "rows": rows.count, "rebuilding": true
+                "rows": rows.count, "activity": machine.activity.label
             ])
+            // Close the flow *before* starting it again: `beginCalibration` refuses while a
+            // calibration owns the camera, which is what stopped the four-restarts-in-700-ms
+            // loop. Without this the restart was silently refused and the calibration kept
+            // collecting samples tied to the old window geometry — caught by the composition
+            // check, not by a session.
+            endCalibrationActivity(savedMappingAvailable: false)
         }
         beginCalibration()
     }
@@ -562,22 +655,24 @@ struct Tile: Identifiable {
         compactVerificationDeadline = nil
         recheckingSavedCalibration = false
         resetTracking()
-        calibrating = false
-        if let profile = activeCalibrationProfile, let saved = CalibrationStore.load(profile) {
+        // Leaving a calibration always states what the mapping is worth afterwards, from one
+        // place. Reading the disk here and setting `readiness` separately is how an aborted
+        // calibration could leave selection enabled on a stale profile.
+        let saved = activeCalibrationProfile.flatMap { CalibrationStore.load($0) }
+        endCalibrationActivity(savedMappingAvailable: saved != nil)
+        if let saved {
             calibration = saved.calibration
             baseline = saved.baseline
             layout = saved.layout
             precision = saved.precision
             residualField = saved.residualField
             page = "calibration"
-            readiness = .verifyingSaved
-            // Offer the check, do not assume it passed. The drift check is the same two-anchor
-            // test startup uses, so an aborted calibration ends in a verifiable state.
+            // Offer the check, do not assume it passed. The drift check is the same test startup
+            // uses, so an aborted calibration ends in a verifiable state.
             status = "Calibrazione annullata. C'è una calibrazione salvata del \(Self.calibrationDateFormatter.string(from: saved.savedAt)): verificala con Verifica rapida."
         } else {
             layout = .unavailable
             page = "calibration"
-            readiness = .needsCalibration
             status = "Calibrazione annullata e nessuna calibrazione salvata. Fissa Ricalibra quando puoi."
         }
         stats.log("calibration_aborted", ["offeredSaved": activeCalibrationProfile != nil])

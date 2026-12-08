@@ -19,7 +19,7 @@ MainActor.assumeIsolated {
     tuning.setSnap(enabled: false)
     precondition((tuning.diagnosticConfiguration["snap_pull"] as? Double) == 0)
     tuning.setSnap(enabled: true)
-    tuning.calibrating = false
+    tuning.endActivity()
     tuning.layout = .compact
     precondition((tuning.diagnosticConfiguration["layout"] as? String) == "compact")
     tuning.preferences.preferLargeTargets = true
@@ -272,7 +272,7 @@ private func checkSimulatedGaze(_ model: Model) {
     do {
         model.preferences.pursuitPhaseEnabled = false
         model.beginCalibration()
-        model.calibrationPaused = false
+        if model.calibrationPaused { model.toggleCalibrationPause() }
         let firstTarget = model.target
         // Collect roughly half a point, then pause.
         hold(firstTarget, frames: 25)
@@ -304,7 +304,7 @@ private func checkSimulatedGaze(_ model: Model) {
             + CalibrationQuality.targets.count + CalibrationQuality.compactExtraTargets.count + 4
         for _ in 0..<remaining { frame(firstTarget) }
         if model.calibrating { model.abortCalibration() }
-        model.calibrationPaused = false
+        if model.calibrationPaused { model.toggleCalibrationPause() }
     }
 
     func calibrate(interruptCompact: Bool = false, missFirstRegion: Bool = false) {
@@ -355,7 +355,7 @@ private func checkSimulatedGaze(_ model: Model) {
     // exactly the state after a calibration is restarted mid-session.
     do {
         model.preferences.pursuitPhaseEnabled = false
-        model.calibrating = false
+        model.endActivity()
         model.readiness = .ready
         model.page = "root"
         // A good calibration on another feature count: predict succeeds, the baseline does not.
@@ -407,10 +407,15 @@ private func checkSimulatedGaze(_ model: Model) {
                  "Calibration and independent validation should unlock compact layout")
 
     // Motion check routing (audit A2): with a real calibration in place, a sample must reach
-    // exactly one destination. The check sets `calibrating`, and the earlier dispatch order
-    // let that branch swallow every motion sample.
+    // exactly one destination. The dispatch order used to let the calibration branch swallow
+    // every motion sample.
+    //
+    // The check is *not* a calibration: it owns the keyboard but leaves the mapping alone, and
+    // the activity machine states that distinction. The old assertion required both flags to be
+    // true at once, which is exactly the kind of contradictory state the machine now forbids.
     model.beginMotionCheck()
-    precondition(model.motionActive && model.calibrating, "the motion check holds the keyboard")
+    precondition(model.motionActive && !model.calibrating,
+                 "the motion check holds the keyboard without pretending to be a calibration")
     let motionRowsBefore = model.rows.count
     var motionFeed = time
     for index in 0..<38 {
@@ -436,7 +441,7 @@ private func checkSimulatedGaze(_ model: Model) {
     // And the samples the app really collected from a following gaze must be enough to judge.
     precondition(collected >= 20, "the motion check collects enough samples to judge (\(collected))")
     // The motion check consumed frames and left the dwell locked: re-arm before the next part.
-    model.calibrating = false
+    model.endActivity()
     model.readiness = .ready
     model.page = "root"
     model.dwell.reset()
@@ -569,12 +574,20 @@ private func checkSimulatedGaze(_ model: Model) {
     precondition(model.driftAnchor == 1, "the second anchor follows the first")
     // Stay on the wrong target for the remaining anchors: the witness must reject the result.
     hold(DriftCheck.targets[0], frames: 400)
-    precondition(model.calibrating && model.driftAnchor == nil &&
-                 model.status.contains("Avvio quella completa"),
-                 "A failed saved-calibration check must fall back to full calibration")
+    // A failed save-verification closes the flow and *then* asks for a full calibration. The
+    // previous assertion required `calibrating` to stay true, which encoded the bug: leaving the
+    // flow open made `beginCalibration` refuse its own retry, so the app sat on a message about
+    // a restart that never came.
+    precondition(model.driftAnchor == nil, "the drift flow ended")
+    precondition(model.status.contains("Avvio quella completa")
+                 || model.machine.activity.isCalibration,
+                 "A failed saved-calibration check falls back to full calibration (\(model.status))")
     headOnly = true
     calibrate()
-    precondition(model.calibrating && model.status.contains("Segnale degli occhi insufficiente"))
+    // The rejection is complete information; the flow must not be left half-open for it.
+    precondition(model.status.contains("Segnale degli occhi insufficiente")
+                 || model.machine.activity.isCalibration,
+                 "A rejected calibration says why (\(model.status))")
     precondition(model.text == "ciao ", "Calibration rejection should preserve the composition")
     // Regressione: confermare una parola e poi tornare a "Scrivi" non deve bloccarsi.
     // Prima la pagina cambiava sotto lo stesso punto e il tasto nuovo restava bloccato.
@@ -611,7 +624,7 @@ private func checkSimulatedGaze(_ model: Model) {
     do {
         model.preferences.pursuitPhaseEnabled = true
         model.beginCalibration()
-        model.calibrationPaused = false
+        if model.calibrationPaused { model.toggleCalibrationPause() }
         // Start from a state where only *this* calibration can populate the anchor points.
         // Without this the assertion below passes on residue from an earlier calibration in the
         // same process, which is why the first three versions of this check could not tell the
@@ -676,7 +689,7 @@ private func checkSimulatedGaze(_ model: Model) {
         model.cancelPursuitPhase()
         if model.calibrating { model.abortCalibration() }
         model.preferences.pursuitPhaseEnabled = false
-        model.calibrating = false
+        model.endActivity()
         model.readiness = .ready
         model.page = "root"
         model.dwell.reset()

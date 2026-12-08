@@ -31,8 +31,7 @@ extension Model {
         guidedPhaseIndex = 0
         guidedPhaseStart = nil
         guidedTarget = GuidedTest.staticTargets[0]
-        guidedActive = true
-        calibrating = true
+        guard beginGuidedActivity() else { return }
         page = "guided"
         calibrationMessage = GuidedTest.Phase.staticAccuracy.instruction
         DiagnosticLog.shared.info(.session, "guided_test_started",
@@ -143,8 +142,7 @@ extension Model {
     /// Ends the test and produces the numeric report.
     func finishGuidedTest() {
         guard guidedActive else { return }
-        guidedActive = false
-        calibrating = false
+        endActivity()
         page = "guided"
         let readingSeconds = guidedReadingStart.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
         let writingSeconds = guidedWritingStart.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
@@ -173,8 +171,7 @@ extension Model {
     }
 
     func cancelGuidedTest() {
-        guidedActive = false
-        calibrating = false
+        endActivity()
         page = "root"
         status = "Prova guidata annullata."
     }

@@ -29,8 +29,14 @@ extension Model {
         pursuitStart = nil
         pursuitResult = nil
         pursuitLatency = nil
-        pursuitActive = true
-        calibrating = true
+        // The machine decides whether this stage may start: it needs a mapping, and it needs a
+        // calibration in progress. Asking it instead of setting two flags is the whole point.
+        guard enterCalibrationStage(.moving(progress: 0)) else {
+            DiagnosticLog.shared.warning(.calibration, "moving_phase_refused", [
+                "activity": machine.activity.label, "mapping": "\(machine.mapping)"
+            ])
+            return false
+        }
         useSaccadePass = true
         pursuitFramesSeen = 0
         pursuitFilter.reset()
@@ -106,7 +112,6 @@ extension Model {
         guard pursuitActive else { return }
         pursuitTimeout?.cancel()
         pursuitTimeout = nil
-        pursuitActive = false
         let frames = pursuitFramesSeen
         calibrationProgress = 0
         // The saccade estimator replaces the circle one. Measured, the circle attributes the
@@ -187,7 +192,6 @@ extension Model {
     private func finishPursuitWithoutMeasurement() {
         pursuitTimeout?.cancel()
         pursuitTimeout = nil
-        pursuitActive = false
         DiagnosticLog.shared.warning(.calibration, "saccade_no_frames", [
             "frames_seen": pursuitFramesSeen
         ])
@@ -238,11 +242,9 @@ extension Model {
         pursuitTimeout = nil
         pursuitFramesSeen = 0
         useSaccadePass = false
-        pursuitActive = false
-        pursuitActive = false
         pursuitSamples.removeAll(keepingCapacity: true)
         pursuitStart = nil
         calibrationProgress = 0
-        target = MotionCheck.circleTarget(at: 0)
+        target = MotionCheck.saccadePoints[0]
     }
 }

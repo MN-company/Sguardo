@@ -4,6 +4,15 @@ import GazeCore
 extension Model {
     func beginCalibration() {
         guard !demo else { return }
+        // One entry point, and the machine decides. `startCalibration` refuses while any flow
+        // owns the camera, which is what stopped the four-calibrations-in-700-ms loop where
+        // `beginCalibration` was called by the resize its own white panel caused.
+        guard beginActivityCalibration() else {
+            DiagnosticLog.shared.info(.calibration, "begin_refused", [
+                "current": machine.activity.label
+            ])
+            return
+        }
         DiagnosticLog.shared.info(.calibration, "begin",
                                   ["grid": CalibrationQuality.calibrationGrid.count,
                                    "verification": CalibrationQuality.targets.count,
@@ -13,7 +22,6 @@ extension Model {
         driftAnchor = nil
         recheckingSavedCalibration = false
         driftAttempts = 0
-        calibrationPaused = false
         cancelPursuitPhase()
         pursuitGainFactor = 1
         pursuitNote = ""
@@ -24,8 +32,7 @@ extension Model {
         calibrationRetry?.cancel()
         calibrationRetry = nil
         compactVerificationDeadline = nil
-        calibrating = true
-        readiness = .needsCalibration
+        setMappingState(.unavailable)
         validation = false
         retriedValidationRegion = nil
         retriedFitPoint = nil
@@ -67,8 +74,20 @@ extension Model {
     /// exactly what feeds the collection weight and the drift gate.
     func toggleCalibrationPause() {
         guard calibrating, !demo else { return }
-        calibrationPaused.toggle()
-        if calibrationPaused {
+        if machine.isPaused {
+            // Resume: the machine returns the stage that was interrupted, so the user goes back
+            // to the point they stopped on instead of restarting the whole grid.
+            let stage = resumeCalibrationActivity()
+            if stage != nil { restartCurrentPoint() }
+            refreshCalibrationMessage()
+            status = "Ripreso."
+            if driftAnchor != nil { armDriftTimeout() }
+            DiagnosticLog.shared.info(.calibration, "resume", [
+                "phase": machine.activity.label,
+                "point": index, "drift_anchor": driftAnchor ?? -1
+            ])
+        } else {
+            guard pauseCalibrationActivity() else { return }
             // Nothing may complete while the user is not looking: the drift watchdog is the one
             // timer that could still fire and end a verification mid-break.
             driftTimeout?.cancel()
@@ -77,39 +96,27 @@ extension Model {
             elapsed = 0
             status = "Calibrazione in pausa. Premi Spazio per riprendere, Esc per annullare."
             calibrationMessage = calibrationPausedMessage
-            // `total` is 0 during the moving phase because it has no target list; logging it
-            // bare made the pause look like a calibration of zero points.
             DiagnosticLog.shared.info(.calibration, "pause", [
-                "phase": calibrationPhaseName,
+                "phase": machine.activity.label,
                 "point": index, "total": targets.count, "drift_anchor": driftAnchor ?? -1,
                 "discarded_samples": collected.count + driftSamples.count
-            ])
-        } else {
-            restartCurrentPoint()
-            refreshCalibrationMessage()
-            status = "Ripreso."
-            if driftAnchor != nil { armDriftTimeout() }
-            DiagnosticLog.shared.info(.calibration, "resume", [
-                "phase": calibrationPhaseName,
-                "point": index, "drift_anchor": driftAnchor ?? -1
             ])
         }
     }
 
-    /// Which stage the pause interrupted. Used by the messages and the log, because the three
-    /// stages have different clocks and a pause means something different in each.
-    var calibrationPhaseName: String {
-        if pursuitActive { return "pursuit" }
-        if driftAnchor != nil { return "drift" }
-        if validation { return "verification" }
-        return "grid"
-    }
+    /// Which stage the pause interrupted, from the machine rather than inferred from flags.
+    var calibrationPhaseName: String { machine.activity.label }
 
     private var calibrationPausedMessage: String {
-        switch calibrationPhaseName {
-        case "pursuit": return "In pausa · Spazio per riprendere il giro · Esc per annullare"
-        case "drift": return "In pausa · Spazio per riprendere la verifica · Esc per annullare"
-        default: return "In pausa · Spazio per riprendere · Esc per annullare"
+        switch calibrationStage {
+        case .moving?:
+            return "In pausa · Spazio per riprendere il movimento · Esc per annullare"
+        case .drift?:
+            return "In pausa · Spazio per riprendere la verifica · Esc per annullare"
+        case .verifying?:
+            return "In pausa · Spazio per riprendere la verifica · Esc per annullare"
+        default:
+            return "In pausa · Spazio per riprendere · Esc per annullare"
         }
     }
 
@@ -121,14 +128,20 @@ extension Model {
         calibrationProgress = 0
         elapsed = 0
         if pursuitActive {
-            // The circle restarts from the beginning. Resuming mid-circle would ask the eye to
-            // find a dot that has moved on, and the samples either side of the break would
-            // describe two different phases of the same motion.
+            // The pass restarts from the beginning: resuming mid-way would ask the eye to find a
+            // dot that has moved on, and the samples either side of the break would describe two
+            // different phases of one motion.
             pursuitSamples.removeAll(keepingCapacity: true)
             pursuitStart = nil
             pursuitFilter.reset()
-            target = MotionCheck.circleTarget(at: 0)
+            pursuitStartedAt = ProcessInfo.processInfo.systemUptime
+            target = MotionCheck.saccadePoints[0]
         }
+    }
+
+    /// The mapping state a drift check starts from: the saved profile is under verification.
+    private func savedMappingStateForDrift() -> MappingState {
+        .unverified
     }
 
     /// Rebuilds the prompt for the point currently shown, after a pause replaced it.
@@ -151,9 +164,15 @@ extension Model {
         driftAnchor = 0
         firstAnchorSamples.removeAll()
         driftAnchors.removeAll()
-        calibrating = true
+        // The drift check is a calibration stage. If a calibration is not running, start one
+        // first: the machine refuses a stage change outside a calibration, which is what keeps
+        // "drift" from being representable on its own.
+        if !calibrating {
+            guard beginActivityCalibration() else { return }
+            setMappingState(savedMappingStateForDrift())
+        }
+        guard enterCalibrationStage(.drift(anchor: 0, total: DriftCheck.targets.count)) else { return }
         driftAttempts += 1
-        calibrationPaused = false
         driftFramesSeen = 0
         driftRejections.removeAll()
         driftFilter.reset()
@@ -250,7 +269,20 @@ extension Model {
             "checking_saved": checkingSavedCalibration
         ])
         resetTracking()
-        calibrating = false
+        // Leave the drift stage through the machine, which states what the mapping is worth.
+        if let correction {
+            finishDriftActivity(success: true)
+        } else if checkingSavedCalibration, driftAttempts < 2 {
+            // A single failed check is a blink or a posture shift, not a broken mapping. Stay
+            // inside the calibration and retry, rather than exiting and re-entering: exiting
+            // would make the machine declare the mapping unavailable, which is the "app forgot
+            // my calibration for no reason" failure.
+            status = "Verifica non riuscita. Riprovo una volta: guarda ogni punto e tieni la testa ferma."
+            resetDriftStage()
+            return
+        } else {
+            endCalibrationActivity(savedMappingAvailable: checkingSavedCalibration)
+        }
         if let correction {
             // A similarity transform, applied whole: scale, rotation, translation. Replacing
             // rather than blending is measured — blending leaves half the drift in place and
@@ -267,21 +299,40 @@ extension Model {
                 "tx": correction.tx, "ty": correction.ty
             ])
             page = "root"
-        } else if checkingSavedCalibration, driftAttempts < 2 {
-            // One retry before asking for eighty seconds of calibration. A single failed check
-            // is usually a blink, a lane change of posture, or the user looking at the dot a
-            // moment too late — not a broken mapping. The first version went straight to a full
-            // calibration, which is the most expensive possible response to a two-second slip.
-            status = "Verifica non riuscita. Riprovo una volta: guarda ogni punto e tieni la testa ferma."
-            beginDriftCheck(checkingSavedCalibration: true)
         } else if checkingSavedCalibration {
             beginCalibration()
             status = "La calibrazione salvata non regge due verifiche. Avvio quella completa."
         } else {
-            readiness = .needsCalibration
             status = "Verifica deriva non riuscita. Riprova o esegui una calibrazione completa."
             page = "calibration"
         }
+    }
+
+    /// Ends a drift verification and states the mapping's worth.
+    ///
+    /// The drift check is a whole flow, not a stage that hands over: when it succeeds the app
+    /// returns to the keyboard with a verified mapping; when it fails, the saved profile stays
+    /// available for a retry. Leaving the calibration open on success kept the keyboard disabled
+    /// — caught by the composition check, which expects selection to return.
+    private func finishDriftActivity(success: Bool) {
+        // End the flow first: the machine refuses a mapping change while a calibration is
+        // running in some paths, and "verified" must mean "usable now".
+        endCalibrationActivity(savedMappingAvailable: success)
+        if success { setMappingState(.ready) }
+    }
+
+    /// Restarts the drift stage in place, without leaving the calibration.
+    private func resetDriftStage() {
+        driftAnchor = 0
+        driftSamples.removeAll(keepingCapacity: true)
+        driftAnchors.removeAll()
+        firstAnchorSamples.removeAll()
+        driftFramesSeen = 0
+        driftRejections.removeAll()
+        driftFilter.reset()
+        driftSchedule.markAnchored(at: ProcessInfo.processInfo.systemUptime)
+        showDriftTarget(0)
+        armDriftTimeout()
     }
 
     func collect(_ o: Observation) {
@@ -504,6 +555,11 @@ extension Model {
             return true
         }
         // The calibration exists now. Measure the movement against it, then verify.
+        // The fit succeeded, so a mapping now exists. Say so before anything measures it: the
+        // moving phase is only legal with a mapping, and the machine enforces that. Declaring it
+        // *unverified* rather than *ready* is the honest state — it has not been checked against
+        // the verification targets yet.
+        setMappingState(.unverified)
         if runPursuitAfterFit, preferences.pursuitPhaseEnabled, beginPursuitPhase() { return true }
         beginVerificationStage()
         return true
@@ -615,15 +671,22 @@ extension Model {
                 status = "Segnale degli occhi insufficiente. Nuova calibrazione tra 4 secondi."
                 calibrationMessage = "Guarda i punti muovendo solo gli occhi. Tieni la testa ferma, se puoi."
             }
+            // The retry must close the failed flow *before* starting the new one. The first
+            // version called `beginCalibration` while the calibration was still open, and
+            // `beginCalibration` refuses in that case — so the retry was silently dropped and
+            // the app sat on "nuova calibrazione tra 4 secondi" for ever. That is the exact
+            // failure the user reported as "I cannot get past the calibration".
+            endCalibrationActivity(savedMappingAvailable: false)
             calibrationRetry = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 self?.beginCalibration()
             }
             return
         }
-        calibrating = false
+        // The one place a calibration becomes usable. The machine states it, so no other path
+        // can declare a mapping ready by accident.
+        finishCalibrationActivity()
         page = "root"
-        readiness = .ready
         dwell.reset()
         isDwellLocked = dwell.locked
         filter.reset()
