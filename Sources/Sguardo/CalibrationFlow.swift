@@ -13,6 +13,10 @@ extension Model {
         driftAnchor = nil
         recheckingSavedCalibration = false
         driftAttempts = 0
+        calibrationPaused = false
+        cancelPursuitPhase()
+        pursuitGainFactor = 1
+        pursuitNote = ""
         firstAnchorSamples.removeAll()
         driftTransform = .identity
         residualField = nil
@@ -49,6 +53,63 @@ extension Model {
         calibrationMessage = "Calibrazione 1/\(targets.count) • circa \(seconds) secondi in tutto. Esc per annullare."
     }
 
+    /// Pauses or resumes a calibration in progress, keeping the current point.
+    ///
+    /// Why this exists: calibration asks the eyes to hold a fixation about fifty times in a row,
+    /// and it is the most eye-tiring minute in the app. The only escape was `Esc`, which throws
+    /// the whole thing away. Space now stops the clock instead.
+    ///
+    /// It is a *real* pause, not a frozen screen. The samples already collected for the current
+    /// point are discarded and the settle restarts on resume, because the two halves of a point
+    /// recorded either side of a one-minute break describe two different bodies: the head moved,
+    /// the eyes relaxed, the blink rate changed. Averaging them would give a point with a mean
+    /// that belongs to neither posture and a spread that overstates the noise — and the spread is
+    /// exactly what feeds the collection weight and the drift gate.
+    func toggleCalibrationPause() {
+        guard calibrating, !demo else { return }
+        calibrationPaused.toggle()
+        if calibrationPaused {
+            // Nothing may complete while the user is not looking: the drift watchdog is the one
+            // timer that could still fire and end a verification mid-break.
+            driftTimeout?.cancel()
+            driftTimeout = nil
+            calibrationProgress = 0
+            elapsed = 0
+            status = "Calibrazione in pausa. Premi Spazio per riprendere, Esc per annullare."
+            calibrationMessage = "In pausa · Spazio per riprendere · Esc per annullare"
+            DiagnosticLog.shared.info(.calibration, "pause", [
+                "point": index, "total": targets.count, "drift_anchor": driftAnchor ?? -1,
+                "discarded_samples": collected.count + driftSamples.count
+            ])
+        } else {
+            restartCurrentPoint()
+            refreshCalibrationMessage()
+            status = "Ripreso."
+            if driftAnchor != nil { armDriftTimeout() }
+            DiagnosticLog.shared.info(.calibration, "resume", [
+                "point": index, "drift_anchor": driftAnchor ?? -1
+            ])
+        }
+    }
+
+    /// Drops whatever was collected for the point in progress and restarts its settle.
+    private func restartCurrentPoint() {
+        stageStart = nil
+        collected.removeAll(keepingCapacity: true)
+        driftSamples.removeAll(keepingCapacity: true)
+        calibrationProgress = 0
+        elapsed = 0
+    }
+
+    /// Rebuilds the prompt for the point currently shown, after a pause replaced it.
+    private func refreshCalibrationMessage() {
+        if let anchor = driftAnchor {
+            calibrationMessage = "Controllo deriva \(anchor + 1)/\(DriftCheck.targets.count) • guarda il punto"
+        } else if index < targets.count {
+            calibrationMessage = "\(validation ? "Verifica indipendente" : "Calibrazione") \(index + 1)/\(targets.count) • guarda il punto"
+        }
+    }
+
     func beginDriftCheck(checkingSavedCalibration: Bool = false) {
         guard !demo else {
             page = "root"
@@ -62,8 +123,11 @@ extension Model {
         driftAnchors.removeAll()
         calibrating = true
         driftAttempts += 1
+        calibrationPaused = false
         driftFramesSeen = 0
         driftRejections.removeAll()
+        driftFilter.reset()
+        driftSamples.removeAll(keepingCapacity: true)
         showDriftTarget(0)
         armDriftTimeout()
     }
@@ -110,7 +174,8 @@ extension Model {
         } else {
             finishDriftCheck(DriftCheck.transform(first: driftAnchors[0],
                                                   second: driftAnchors[1],
-                                                  witness: driftAnchors[2])?.transform)
+                                                  witness: driftAnchors[2],
+                                                  maximumSpread: driftSpreadLimit)?.transform)
         }
     }
 
@@ -130,8 +195,15 @@ extension Model {
         let partial = driftSamples.count
         let framesSeen = driftFramesSeen
         let rejections = driftRejections
+        // Per-anchor spread is the number that says whether the user was holding still. It is
+        // logged for *every* anchor, accepted or not: without it a failed verification is a
+        // boolean, and a boolean cannot be acted on.
+        let limit = driftSpreadLimit
+        let spreads: [Double] = driftAnchors.map { samples in
+            DriftCheck.centre(samples, maximumSpread: limit)?.spread ?? -1
+        }
         let perAnchorResidual: [Double] = driftAnchors.compactMap { samples in
-            guard let centre = DriftCheck.robustCentre(samples) else { return nil }
+            guard let centre = DriftCheck.robustCentre(samples, maximumSpread: limit) else { return nil }
             return centre.distance(Point(0.5, 0.5))
         }
         DiagnosticLog.shared.info(.calibration, "drift_check_finished", [
@@ -141,6 +213,8 @@ extension Model {
             "partial_anchor_samples": partial,
             "frames_seen": framesSeen,
             "rejections": rejections,
+            "spread_per_anchor": spreads.map { ($0 * 10000).rounded() / 10000 },
+            "spread_limit": (limit * 10000).rounded() / 10000,
             "offsets_from_centre": perAnchorResidual,
             "transform": correction?.summary ?? "nessuna",
             "checking_saved": checkingSavedCalibration
@@ -236,6 +310,10 @@ extension Model {
             }
         }
         if !validation {
+            // The lattice is complete. Before fitting, measure the one error the lattice cannot
+            // see: lag and gain while the eyes move. The fit then happens with the correction
+            // in place, so the independent verification tests the mapping the user will get.
+            if preferences.pursuitPhaseEnabled, beginPursuitPhase() { return }
             guard refitCalibration() else { return }
             return
         }
@@ -245,12 +323,40 @@ extension Model {
     /// Fits the calibration, retrying a single grossly inconsistent fixation once.
     /// Returns true when the flow moved on (to validation, or to a single point retry).
     @discardableResult
-    private func refitCalibration() -> Bool {
+    func refitCalibration() -> Bool {
         let penalties = FeatureLayout.penalties()
         guard calibration.fitRobust(rows, penaltyShape: penalties,
                                      collectionWeights: rowWeights) else {
             status = "Calibrazione fallita"
             beginCalibration()
+            return true
+        }
+        // A fit can reproduce its own points and still be unusable: if the mapping turns a 1%
+        // landmark change into a screen-wide jump, the pointer will be chaos and the reported
+        // error will not say so. This user's profile measured 15.5x against a healthy 2-3x, and
+        // the app kept calibrating forever without ever naming the reason.
+        let probe = (0..<FeatureLayout.count).map { index in
+            rows.map { $0.0[index] }.reduce(0, +) / Double(rows.count)
+        }
+        let amplification = CalibrationStability.amplification(of: calibration, around: probe)
+        DiagnosticLog.shared.info(.calibration, "fit_conditioning", [
+            "amplification": (amplification * 100).rounded() / 100,
+            "limit": CalibrationStability.maximumAmplification,
+            "lambda": calibration.diagnostics?.lambda ?? -1,
+            "dof": (calibration.diagnostics?.effectiveDegreesOfFreedom ?? -1),
+            "inlier_fraction": calibration.diagnostics?.inlierFraction ?? -1
+        ])
+        if amplification > CalibrationStability.maximumAmplification {
+            // Say what is wrong and what fixes it, instead of "calibrazione non superata".
+            status = String(
+                format: "Calibrazione instabile (amplificazione %.0fx, limite %.0fx): la mappa trasforma il rumore in salti.",
+                amplification, CalibrationStability.maximumAmplification)
+            calibrationMessage = "Instabile. Non muovere la testa, guarda il centro del punto, e tieni entrambi gli occhi nella stessa posa."
+            retriedFitPoint = nil
+            calibrationRetry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                self?.beginCalibration()
+            }
             return true
         }
         stats.log("calibration_fit", [
@@ -355,6 +461,7 @@ extension Model {
             layout = .unavailable
             precision = "Punti di verifica insufficienti"
         }
+        if !pursuitNote.isEmpty { precision += " · " + pursuitNote }
         let comparison = CalibrationComparison(fit: rows, validation: validationFeatures)
         let supportsEyes = comparison?.supportsEyeControl == true
         // The residual field: measured here, decided here, on points the field was not built
@@ -532,7 +639,7 @@ extension Model {
     /// user can ignore — and never appears mid-word, when taking the eyes off the text costs
     /// more than the drift does.
     func offerDriftAnchorIfDue(now: Double) {
-        guard isReady, !calibrating, !motionActive, !guidedActive, !isPaused,
+        guard isReady, !calibrating, !motionActive, !guidedActive, !isPaused, !calibrationPaused,
               readiness == .ready, driftAnchor == nil, !demo else { return }
         let writing = !pending.isEmpty || page == "confirm" || page == "reply"
         guard driftSchedule.shouldAnchor(now: now, userIsWriting: writing) else { return }

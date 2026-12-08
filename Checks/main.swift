@@ -75,6 +75,58 @@ func samples(_ target: Point, shift: Point, spread: Double = 0) -> [Point] {
     }
 }
 
+// A fixation is as noisy as the instrument, not as noisy as a constant.
+//
+// Measured on the real user: 90 samples across three anchors, all collected, all refused, on a
+// profile whose own reported oscillation is 6.7%. The old fixed 0.030 gate was below the
+// tracker's floor, so the drift verification could never succeed and every launch fell through
+// to an eighty-second recalibration. These checks make that impossible to reintroduce.
+do {
+    let target = Point(0.30, 0.53)
+    let shift = Point(0.02, -0.01)
+    func cloud(spread: Double, count: Int = 30) -> [Point] {
+        (0..<count).map { index in
+            let angle = Double(index) * 2.399963  // golden angle: even coverage, no lattice
+            let radius = spread * (index.isMultiple(of: 2) ? 1.0 : 0.55)
+            return Point(target.x + shift.x + radius * cos(angle),
+                         target.y + shift.y + radius * sin(angle))
+        }
+    }
+
+    // A 6.7% instrument: refused by the old constant, accepted by the derived gate.
+    let realistic = cloud(spread: 0.067)
+    check(DriftCheck.robustCentre(realistic, maximumSpread: 0.030) == nil,
+          "a 6.7% fixation is refused by the old 3% constant (the bug)")
+    check(DriftCheck.robustCentre(realistic, maximumSpread: 0.080) != nil,
+          "the same fixation is accepted when the gate comes from the profile")
+
+    // The gate still does its job: a blink-sized excursion is refused even with the wide gate.
+    var blink = cloud(spread: 0.05)
+    blink[5] = Point(target.x + 0.4, target.y - 0.3)
+    blink[17] = Point(target.x - 0.35, target.y + 0.4)
+    if let fixation = DriftCheck.centre(blink, maximumSpread: 0.080) {
+        check(!fixation.rejected,
+              String(format: "the trimmed centre survives two bad frames (spread %.3f)", fixation.spread))
+    } else {
+        check(false, "a fixation with two bad frames is still measurable")
+    }
+
+    // And a genuinely unstable fixation is still refused, at the wide gate.
+    check(DriftCheck.robustCentre(cloud(spread: 0.20), maximumSpread: 0.080) == nil,
+          "a fixation that does not hold still is refused even with the wide gate")
+
+    // The gate is bounded on both ends, so a garbage calibration cannot open it arbitrarily.
+    // Cloud RMS is 0.807 x the requested spread, so 0.20 lands at 0.16 — past the 0.120 ceiling.
+    if let wide = DriftCheck.centre(cloud(spread: 0.20), maximumSpread: 5.0) {
+        check(wide.rejected,
+              String(format: "an absurd gate is clamped to 12%%, not trusted (spread %.3f)", wide.spread))
+    } else {
+        check(false, "the wide-gate fixation is measurable at all")
+    }
+    check(DriftCheck.centre(cloud(spread: 0.002), maximumSpread: 0.0)?.rejected ?? false == false,
+          "an absurdly tight gate is clamped up to the instrument floor")
+}
+
 // The two-point API keeps its own targets; `targets` now carries a third witness.
 let anchors = DriftCheck.primaryTargets
 let translation = Point(0.06, -0.035)
@@ -1701,6 +1753,170 @@ do {
     }
     check(wasBlocked == "a", "the arming activation blocks its own key as usual")
     check(rearmedOnBlocked, "a different key arms after a reset (the block does not survive it)")
+}
+
+
+// MARK: - A calibration pause is not a keyboard pause
+//
+// They look like the same "pause" and are not. The keyboard pause has a resume tile, a lock and
+// an anchor to clear; a calibration pause must leave every one of those untouched, because the
+// keyboard has not been used and will not be resumed into. Conflating them was the obvious first
+// implementation and the reason this check exists.
+
+do {
+    var keyboardPause = Dwell()
+    // Arm, then run a normal selection so there is a block and an anchor to protect.
+    for frame in 0..<10 { _ = keyboardPause.update(nil, time: Double(frame) / 30) }
+    for frame in 10..<70 {
+        _ = keyboardPause.update("a", time: Double(frame) / 30, duration: 0.6,
+                                 released: frame == 10, neutral: false)
+    }
+    precondition(keyboardPause.blockKey == "a", "a selection blocks its key")
+    // Nothing about the dwell changes when a *calibration* pauses: the type is not even told.
+    // What must hold is that the state survives a gap of the length a break has, because the
+    // app keeps feeding it frames while paused (they are dropped before any collector, so the
+    // dwell sees a continuous stream and its own 0.3 s reset never fires).
+    for frame in 70..<160 {
+        _ = keyboardPause.update("a", time: Double(frame) / 30, duration: 0.6,
+                                 released: false, neutral: false)
+    }
+    check(keyboardPause.blockKey == "a",
+          "a long break without leaving the key keeps the block (no accidental repeat)")
+    check(keyboardPause.locked == false,
+          "the dwell does not re-lock merely because time passed")
+}
+
+
+// MARK: - The mapping must not amplify noise into cursor jumps
+//
+// This is the defect that made calibration impossible to pass: a fit that reproduced its own
+// points by putting huge cancelling coefficients on two nearly identical eye columns moved the
+// pointer 15.5% of the screen for a 1% landmark change. The RMSE looked like a mapping problem;
+// the mapping was degenerate. Measured on the user's own saved profile.
+
+do {
+    // The real degenerate case, using the coefficients from this user's own saved profile.
+    //
+    // Recorded verbatim from calibration-v8.json. Two columns that are the same signal (both
+    // pupils) carry coefficients of -2.15 and -13.98 that cancel; a 1% landmark change then moves
+    // the prediction 15% of the screen. Reproducing the numbers beats inventing a case: the first
+    // version of this check built a synthetic "degenerate" design that the ridge tamed perfectly
+    // (0.7x), which would have let the real defect through.
+    var recorded = Calibration()
+    recorded.wx = [0.29885, -4.61863, 3.75845, -0.50448, -6.63147, 0, 0, 0, -0.09994, 0.62301, 0.05061, 0.13115]
+    recorded.wy = [1.03357, 4.35506, -2.15287, -4.41183, -13.98176, 0, 0, 0, 0.71810, -4.49008, -0.88357, 0.17798]
+    let recordedProbe = [1.0, -0.07571, 0.10079, -0.00925, 0.06403, 0, 0, 0,
+                         -0.02019, -0.16779, -0.14497, -0.01500]
+    let measuredAmplification = CalibrationStability.amplification(of: recorded, around: recordedProbe)
+    check(measuredAmplification > CalibrationStability.maximumAmplification,
+          String(format: "the recorded degenerate mapping is detected (%.1fx, limit %.0fx)",
+                 measuredAmplification, CalibrationStability.maximumAmplification))
+    check(CalibrationStability.isDegenerate(recorded, around: recordedProbe),
+          "and the guard refuses it")
+
+    // A healthy design must pass the same guard, or it would refuse every good calibration.
+    var healthy = [([Double], Point)]()
+    for row in 0..<7 {
+        for column in 0..<7 {
+            let x = Double(column) / 6 - 0.5, y = Double(row) / 6 - 0.5
+            healthy.append(([1, x * 0.2, y * 0.2, x * 0.19, y * 0.21,
+                             0.01, -0.02, 0.005, x * 0.05, y * 0.05, 0.1, -y * 0.05],
+                            Point(0.5 + x * 0.7, 0.5 + y * 0.7)))
+        }
+    }
+    var good = Calibration()
+    if good.fitRobust(healthy, penaltyShape: FeatureLayout.penalties()) {
+        let probe = (0..<12).map { i in healthy.map { $0.0[i] }.reduce(0, +) / Double(healthy.count) }
+        let amplification = CalibrationStability.amplification(of: good, around: probe)
+        check(amplification <= CalibrationStability.maximumAmplification,
+              String(format: "a healthy calibration passes the guard (%.1fx)", amplification))
+    } else {
+        check(false, "a healthy calibration fits")
+    }
+
+    // The eye basis is invertible: orthogonalising must not change what the model predicts.
+    let f = [1.0, -0.08, 0.10, -0.01, 0.06, 0, 0, 0, -0.02, -0.17, -0.14, -0.01]
+    let o = FeatureLayout.orthogonalised(f)
+    check(abs(o[1] - (f[1] + f[3]) / 2) < 1e-12 && abs(o[3] - (f[1] - f[3]) / 2) < 1e-12,
+          "the eye basis is mean and difference")
+    check(o[0] == f[0] && o[5] == f[5] && o[11] == f[11],
+          "orthogonalising leaves the intercept, the pose block and the eyelid alone")
+    // A model fitted in the orthogonal basis must predict the same as one fitted in raw columns.
+    var ortho = Calibration()
+    var raw = Calibration()
+    let orthoRows = healthy.map { (FeatureLayout.orthogonalised($0.0), $0.1) }
+    if ortho.fit(orthoRows, ridge: 0.001, featurePenalties: Array(repeating: 0.001, count: 12)),
+       raw.fit(healthy, ridge: 0.001, featurePenalties: Array(repeating: 0.001, count: 12)) {
+        // `predict` applies the basis change itself, so both take raw features.
+        let probe = healthy[24].0
+        if let a = ortho.predict(probe), let b = raw.predict(probe) {
+            check(a.distance(b) < 0.02,
+                  String(format: "the two bases predict the same point (%.4f)", a.distance(b)))
+        } else {
+            check(false, "both bases predict")
+        }
+    } else {
+        check(false, "both bases fit")
+    }
+}
+
+// MARK: - The moving phase: lag and gain that a static grid cannot see
+//
+// A still fixation reports the same position whether the pipeline is on time or 80 ms late, and
+// whether the mapping under-shoots by 10% or not at all. This is the only measurement that sees
+// either, which is why it is now a step of the calibration rather than a diagnostic page.
+
+do {
+    /// A synthetic subject following the circle, with a known delay and a known gain.
+    func pursuitSamples(latency: Double, gain: Double, noise: Double,
+                        frozen: Bool = false) -> [(time: Double, target: Point, reported: Point)] {
+        var state: UInt64 = 2024
+        func gauss() -> Double {
+            state = state &* 6364136223846793005 &+ 1
+            let u1 = max(1e-12, Double(state >> 11) / Double(UInt64.max >> 11))
+            state = state &* 6364136223846793005 &+ 1
+            let u2 = Double(state >> 11) / Double(UInt64.max >> 11)
+            return (-2 * log(u1)).squareRoot() * cos(2 * .pi * u2)
+        }
+        var samples: [(time: Double, target: Point, reported: Point)] = []
+        let frames = Int(MotionCheck.circleDuration * 30)
+        for index in 0..<frames {
+            let t = Double(index) / 30
+            let progress = t / MotionCheck.circleDuration
+            let dot = MotionCheck.circleTarget(at: progress)
+            // The eye is where the dot was `latency` ago; the mapping reports it with `gain`.
+            let looked = MotionCheck.circleTarget(at: progress - latency / MotionCheck.circleDuration)
+            let reported = frozen
+                ? Point(MotionCheck.circleCentre.x, MotionCheck.circleCentre.y)
+                : Point(MotionCheck.circleCentre.x + (looked.x - MotionCheck.circleCentre.x) * gain + gauss() * noise,
+                        MotionCheck.circleCentre.y + (looked.y - MotionCheck.circleCentre.y) * gain + gauss() * noise)
+            samples.append((time: t, target: dot, reported: reported))
+        }
+        return samples
+    }
+
+    let clean = MotionCheck.evaluatePursuit(samples: pursuitSamples(latency: 0, gain: 1, noise: 0.004))
+    check(clean.isValid, "a clean circular pass is measured (\(clean.summary))")
+    check(abs(clean.gain - 1) < 0.08, String(format: "unity gain is measured (%.3f)", clean.gain))
+    check(clean.latency < 0.04, String(format: "no invented delay (%.0f ms)", clean.latency * 1000))
+
+    let delayed = MotionCheck.evaluatePursuit(samples: pursuitSamples(latency: 0.080, gain: 1, noise: 0.004))
+    check(delayed.isValid, "a delayed pass is measured")
+    check(abs(delayed.latency - 0.080) < 0.021,
+          String(format: "an 80 ms delay is measured as %.0f ms", delayed.latency * 1000))
+
+    let under = MotionCheck.evaluatePursuit(samples: pursuitSamples(latency: 0, gain: 0.88, noise: 0.004))
+    check(under.isValid, "an under-shooting pass is measured")
+    check(abs(under.gain - 0.88) < 0.06,
+          String(format: "a 12%% under-shoot is measured as %.0f%%", under.gain * 100))
+
+    // A pointer that does not move is not a measurement, however well it fits.
+    let frozen = MotionCheck.evaluatePursuit(samples: pursuitSamples(latency: 0, gain: 1, noise: 0.004, frozen: true))
+    check(!frozen.isValid, "a frozen pointer is not a valid pursuit")
+
+    // Too few samples is not a measurement either.
+    let sparse = MotionCheck.evaluatePursuit(samples: Array(pursuitSamples(latency: 0, gain: 1, noise: 0.004).prefix(10)))
+    check(!sparse.isValid, "a pursuit with too few samples is refused")
 }
 
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

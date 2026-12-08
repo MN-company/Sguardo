@@ -61,6 +61,12 @@ struct Tile: Identifiable {
         }
     }
     @Published var isDwellLocked = true
+    /// Calibration is running but the user asked for a break.
+    ///
+    /// Separate from `isPaused`, which belongs to the keyboard: a pause of the *keyboard* must
+    /// not exist while calibrating (there is no keyboard), and a pause of a *calibration* must
+    /// not leave the keyboard in a state it will resume into later.
+    @Published var calibrationPaused = false
     @Published private(set) var systemOneFast = false
     @Published var elapsed = 0.0
     @Published var calibrationProgress = 0.0
@@ -265,6 +271,23 @@ struct Tile: Identifiable {
     var driftFramesSeen = 0
     /// Frames rejected during a drift anchor, by reason, so a failed check can say why.
     var driftRejections: [String: Int] = [:]
+    // Moving phase of calibration (see PursuitFlow).
+    @Published var pursuitActive = false
+    @Published var pursuitResult: MotionCheck.Pursuit?
+    @Published var pursuitNote = ""
+    var pursuitSamples: [(time: Double, target: Point, reported: Point)] = []
+    var pursuitStart: Double?
+    var pursuitFilter = AdaptiveFilter()
+    /// Scalar applied to every prediction, from the measured gain. 1 = no correction.
+    @Published var pursuitGainFactor = 1.0
+
+    /// A dedicated smoother for the drift fixations.
+    ///
+    /// The check used to sample the raw mapping output, one frame at a time: a 6-7% noisy
+    /// instrument asked to measure a 1-2% offset. Ten consecutive filtered frames describe a
+    /// fixation; the raw samples describe the sensor. Kept separate from `filter` so a
+    /// verification never perturbs the pointer state it is verifying.
+    var driftFilter = AdaptiveFilter()
     var driftAnchor: Int?
     var driftSamples: [Point] = []
     /// Samples for each drift anchor in turn; three anchors are needed for the witness check.
@@ -605,6 +628,16 @@ struct Tile: Identifiable {
         }
     }
 
+    /// How noisy a drift fixation is allowed to be before it is refused.
+    ///
+    /// Derived from this calibration's own error instead of a constant. A fixation cannot be
+    /// quieter than the instrument, and the previous fixed 0.030 gate was below this user's
+    /// measured 6.7%: it refused every anchor, on every launch, forever.
+    var driftSpreadLimit: Double {
+        let measured = calibration.error.isFinite ? calibration.error : 0.030
+        return min(0.120, max(0.030, measured * 1.2))
+    }
+
     /// Fit error on the original calibration points after adding `offset` to the mapping.
     private func anchorError(withOffset offset: Point) -> Double {
         guard !anchorPoints.isEmpty else { return calibration.error }
@@ -794,6 +827,14 @@ struct Tile: Identifiable {
     func receive(_ o: Observation?, frameStart: Double? = nil,
                  now: Double = ProcessInfo.processInfo.systemUptime) {
         guard foreground else { return }
+        // A paused calibration consumes nothing: no sample, no deadline, no repair, no timer.
+        // Checked before anything else on purpose. A break is a break — the camera and the
+        // window stay live, and that is all. Leaving the watchdog or the compact-verification
+        // deadline running would end the calibration while the user had their eyes closed.
+        if calibrationPaused {
+            if let o { driftFilter.update(Point(0.5, 0.5), time: o.time) }
+            return
+        }
         feedHealth(o, processingDelay: frameStart.map { now - $0 } ?? 0, now: now)
         evaluateRepairOutcome(now: now)
         persistPersonalIfNeeded(now: now)
@@ -836,6 +877,13 @@ struct Tile: Identifiable {
             if let raw = calibration.predict(o.features) { collectMotion(raw, time: o.time) }
             return
         }
+        if pursuitActive {
+            result = .accepted
+            // Raw prediction: the pursuit measures the mapping, so it must not be given a
+            // mapping already corrected by the quantity it is measuring.
+            if let raw = calibration.predict(o.features) { collectPursuit(raw, time: o.time) }
+            return
+        }
         if calibrating && driftAnchor == nil {
             result = .accepted
             if calibrationRetry == nil { collect(o) }
@@ -868,13 +916,22 @@ struct Tile: Identifiable {
         //     shifted) — it acts on the corrected point.
         // Applying them the other way round would let a scale correction change which part of
         // the field is sampled, which is not what a head movement does.
-        let mapped = residualField.map { $0.correct(raw) } ?? raw
+        // The measured gain of the moving phase, applied to every prediction. It corrects a
+        // mapping that under- or over-shoots, which no static point can reveal.
+        let gained = pursuitGainFactor == 1 ? raw
+            : Point(raw.x * pursuitGainFactor, raw.y * pursuitGainFactor)
+        let mapped = residualField.map { $0.correct(gained) } ?? gained
         if let anchor = driftAnchor {
             driftFramesSeen += 1
             // The anchor measures where the mapping — including the field — puts the gaze.
             // Measuring the raw prediction here and correcting the field-corrected one would
             // attribute the field's own offset to drift and remove the field's benefit.
-            collectDrift(mapped, time: o.time, anchor: anchor)
+            //
+            // Smoothed, not raw: the whole point of the filter is that one frame is mostly
+            // noise. The transform in force is deliberately *not* applied — a drift measurement
+            // is absolute, so the correction that comes out of it replaces the old one rather
+            // than composing with it.
+            collectDrift(driftFilter.update(mapped, time: o.time), time: o.time, anchor: anchor)
             return
         }
         let p = driftTransform.apply(mapped)

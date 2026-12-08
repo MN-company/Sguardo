@@ -106,6 +106,21 @@ struct SettingsView: View {
                     Text("Ultima decisione: \(model.residualFieldNote)")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
+                LabeledContent("Fase in movimento") {
+                    if let pursuit = model.pursuitResult {
+                        Text(pursuit.summary).monospacedDigit()
+                            .foregroundStyle(pursuit.isValid ? .primary : .secondary)
+                    } else {
+                        Text(model.pursuitNote.isEmpty ? "non ancora misurata" : model.pursuitNote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("Correzione di ampiezza") {
+                    Text(String(format: "×%.3f", model.pursuitGainFactor))
+                        .monospacedDigit()
+                }
+                Text("Durante la calibrazione un punto gira in cerchio per quattro secondi. Serve perché i punti fermi non possono vedere due errori: il ritardo della pipeline e un'ampiezza sbagliata. L'ampiezza viene corretta subito; il ritardo viene misurato e, se alto, attribuito alla webcam.")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Deriva applicata") {
                     Text(model.driftTransform.isIdentity
                          ? "nessuna"

@@ -42,6 +42,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             }
                             return nil
                         }
+                        // Space pauses a calibration and resumes it. Holding fifty fixations in
+                        // a row is the most eye-tiring part of the app and the only way out used
+                        // to be Escape, which discarded the work: a break had to be impossible.
+                        // Space is free here because during calibration nothing else wants it.
+                        if event.keyCode == 49, model.calibrating {   // Space
+                            Task { @MainActor in model.toggleCalibrationPause() }
+                            return nil
+                        }
                         let isLessThan = event.characters == "<"
                             || event.charactersIgnoringModifiers == "<"
                             || (event.keyCode == 10 && !event.modifierFlags.contains(.shift))
@@ -244,7 +252,9 @@ struct Board: View {
                 .foregroundStyle(onWhite ? Color(white: 0.25) : Color.secondary)
                 .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Esc annulla la calibrazione")
+            Text(model.calibrationPaused
+                 ? "In pausa · Spazio riprende · Esc annulla"
+                 : "Spazio mette in pausa · Esc annulla")
                 .font(.caption)
                 .foregroundStyle(onWhite ? Color(white: 0.45) : Color(white: 0.6))
             if model.showDiagnostics && model.foreground {
@@ -260,8 +270,21 @@ struct Board: View {
                 .overlay(Circle().stroke(.white.opacity(0.6), lineWidth: 2))
                 .position(x: size.width * model.guidedTarget.x, y: size.height * model.guidedTarget.y)
                 .accessibilityLabel("Punto della prova guidata")
-        } else if model.motionActive {
-            // A moving dot, not a static ring: the eye must follow it to expose the lag.
+        } else if model.pursuitActive || model.motionActive {
+            // A moving dot, not a static ring: the eye must follow it to expose the lag and the
+            // gain. During calibration this is the pursuit phase, and the dot traces a circle.
+            // The trail of the circle, drawn faintly, so the eye can anticipate the path
+            // instead of chasing it: pursuit is much more accurate when the trajectory is known.
+            Circle()
+                .stroke(model.calibrationUsesWhiteBackground
+                        ? Color.black.opacity(0.10) : Color.cyan.opacity(0.12),
+                        lineWidth: 1.5)
+                .frame(width: size.width * MotionCheck.circleRadius * 2,
+                       height: size.width * MotionCheck.circleRadius * 2)
+                .position(x: size.width * MotionCheck.circleCentre.x,
+                          y: size.height * MotionCheck.circleCentre.y)
+                .allowsHitTesting(false)
+                .opacity(model.pursuitActive ? 1 : 0)
             Circle()
                 .fill(.cyan)
                 .frame(width: 26, height: 26)

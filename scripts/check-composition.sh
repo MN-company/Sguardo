@@ -12,7 +12,7 @@ swiftc -whole-module-optimization -emit-module -emit-object -parse-as-library -m
 clang -I Sources/CMediaPipe/include -I Sources/CMediaPipe/vendor -c Sources/CMediaPipe/SGIris.c -o "$check_dir/CMediaPipe.o"
 swiftc -I Sources/CMediaPipe/include -I "$check_dir" -whole-module-optimization -emit-module -emit-object -parse-as-library -module-name GazeVision \
     -emit-module-path "$check_dir/GazeVision.swiftmodule" Sources/GazeVision/*.swift -o "$check_dir/GazeVision.o"
-swiftc -I Sources/CMediaPipe/include -I "$check_dir" "$check_dir/GazeCore.o" "$check_dir/GazeVision.o" "$check_dir/CMediaPipe.o" Sources/Sguardo/{Model,KeyboardFlow,CalibrationFlow,MotionFlow,HealthFlow,GuidedFlow,DiagnosticLog,ScreenContext,ContextCompletion,ReplyFlow,Camera,TextInsertion,StatsLogger,CalibrationStore,Settings}.swift \
+swiftc -I Sources/CMediaPipe/include -I "$check_dir" "$check_dir/GazeCore.o" "$check_dir/GazeVision.o" "$check_dir/CMediaPipe.o" Sources/Sguardo/{Model,KeyboardFlow,CalibrationFlow,MotionFlow,PursuitFlow,HealthFlow,GuidedFlow,DiagnosticLog,ScreenContext,ContextCompletion,ReplyFlow,Camera,TextInsertion,StatsLogger,CalibrationStore,Settings}.swift \
     Checks/Composition/main.swift -o "$check_dir/composition"
 "$check_dir/composition" --demo
 "$check_dir/composition"

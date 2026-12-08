@@ -32,16 +32,44 @@ public enum DriftCheck {
     /// witness stays the same while the offset is accepted more often.
     public static let witnessTolerance = 0.035
 
-    /// Centre of a fixation: the mean when the spread is tight, the median when it is not.
+    /// Centre of a fixation, and a reason when there is none.
     ///
-    /// Neither alone is right. The mean is unbiased — a median of an even number of samples
-    /// lands on one of the two middle values, which shifts the estimate by half the spread and
-    /// was measured as a 0.01 error on a clean synthetic fixation. The median is robust — a
-    /// blink-corrupted frame cannot move it, while it moves a mean by a third of the outlier.
+    /// The spread gate here used to be a fixed `0.030` — three percent of the screen — and that
+    /// single number made the whole drift verification impossible on a real face. A *perfect*
+    /// fixation has the spread of the tracker's own noise, and this user's profile reports
+    /// 6.7% oscillation: every anchor was refused for being "noisy" when it was simply being
+    /// measured by an instrument whose floor is above the gate. The app then reported "drift
+    /// verification failed" and restarted an eighty-second calibration, on every launch.
     ///
-    /// So: trim the worst decile, then average. That is unbiased on clean data and ignores up
-    /// to two bad frames out of sixteen.
-    public static func robustCentre(_ samples: [Point]) -> Point? {
+    /// Measured: 90 samples in three anchors, all collected, all rejected, `ok: false`.
+    ///
+    /// Two fixes, because one was not enough:
+    ///
+    /// 1. **The gate is derived from the calibration's own jitter**, not from a constant. The
+    ///    tracker's noise is what it is; a fixation cannot be quieter than the instrument.
+    /// 2. **Sample the filtered gaze, not the raw prediction.** A single frame is ~6% noisy; ten
+    ///    consecutive filtered frames describe a fixation. The old code sampled the raw mapping
+    ///    output, which threw away the filter the rest of the app relies on.
+    ///
+    /// The gate still does work: it catches the case it exists for, a blink or a head turn in
+    /// the middle of the fixation, because those produce an excursion far above both floors.
+    public static func robustCentre(_ samples: [Point],
+                                    maximumSpread: Double = 0.030) -> Point? {
+        guard let fixation = centre(samples, maximumSpread: maximumSpread),
+              !fixation.rejected else { return nil }
+        return fixation.centre
+    }
+
+    /// The centre plus the measurements behind it, for the log and the status line.
+    public struct Fixation: Sendable {
+        public var centre: Point
+        public var spread: Double
+        public var rejected: Bool
+        public var reason: String
+    }
+
+    public static func centre(_ samples: [Point],
+                              maximumSpread: Double = 0.030) -> Fixation? {
         guard samples.count >= 12,
               samples.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
         let median = Point(samples.map(\.x).sorted()[samples.count / 2],
@@ -56,8 +84,13 @@ public enum DriftCheck {
         // Spread check on the trimmed set, so a rejected fixation is rejected for being noisy
         // rather than for containing one bad frame.
         let squared = trimmed.reduce(0.0) { $0 + pow($1.distance(centre), 2) }
-        guard sqrt(squared / count) <= 0.030 else { return nil }
-        return centre
+        let spread = (squared / count).squareRoot()
+        guard spread.isFinite else { return nil }
+        let limit = max(0.030, min(0.120, maximumSpread))
+        return Fixation(centre: centre, spread: spread, rejected: spread > limit,
+                        reason: spread > limit
+                            ? String(format: "fissaggio instabile (%.1f%% > %.1f%%)", spread * 100, limit * 100)
+                            : "")
     }
 
     /// Translation from two points, unchanged in behaviour so existing callers and tests keep
@@ -83,11 +116,12 @@ public enum DriftCheck {
     /// every point must land within `DriftTransform.residualTolerance` of its target. A single
     /// bad fixation therefore shows up as a residual instead of being blended into a plausible
     /// offset — which is exactly what the witness was for.
-    public static func transform(first: [Point], second: [Point], witness: [Point])
+    public static func transform(first: [Point], second: [Point], witness: [Point],
+                                maximumSpread: Double = 0.030)
         -> (transform: DriftTransform, worstResidual: Double)? {
-        guard let a = robustCentre(first),
-              let b = robustCentre(second),
-              let c = robustCentre(witness) else { return nil }
+        guard let a = robustCentre(first, maximumSpread: maximumSpread),
+              let b = robustCentre(second, maximumSpread: maximumSpread),
+              let c = robustCentre(witness, maximumSpread: maximumSpread) else { return nil }
         let measured = [a, b, c]
         guard let fitted = DriftTransform.fit(sources: measured, targets: targets) else { return nil }
         guard fitted.worstResidual <= DriftTransform.residualTolerance else { return nil }
@@ -104,10 +138,11 @@ public enum DriftCheck {
     /// The offset is the median of the three per-point estimates, so no single point decides.
     /// The witness must then agree: if it does not, the measurement is discarded rather than
     /// partially trusted.
-    public static func correction(first: [Point], second: [Point], witness: [Point]) -> Point? {
-        guard let a = robustCentre(first),
-              let b = robustCentre(second),
-              let c = robustCentre(witness) else { return nil }
+    public static func correction(first: [Point], second: [Point], witness: [Point],
+                                  maximumSpread: Double = 0.030) -> Point? {
+        guard let a = robustCentre(first, maximumSpread: maximumSpread),
+              let b = robustCentre(second, maximumSpread: maximumSpread),
+              let c = robustCentre(witness, maximumSpread: maximumSpread) else { return nil }
 
         let estimates = [Point(targets[0].x - a.x, targets[0].y - a.y),
                          Point(targets[1].x - b.x, targets[1].y - b.y),

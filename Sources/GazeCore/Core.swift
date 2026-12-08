@@ -61,6 +61,49 @@ public struct EyeGeometry: Sendable {
 /// needs to agree can refer to it.
 public enum FeatureLayout {
     public static let count = 12
+
+    /// The four ocular columns, re-expressed as what they actually contain: a common signal and
+    /// a difference.
+    ///
+    /// Why this is not cosmetic. The extractor reports the left eye and the right eye, and on a
+    /// real face those two are almost the same measurement: the correlation of left and right
+    /// pupil offsets is above 0.99, because both eyes rotate together. Two columns that agree to
+    /// 1% are, to a least-squares fit, one column plus noise — and the ridge does not help,
+    /// because it shrinks *coefficients*, not directions.
+    ///
+    /// Measured on this user's own saved profile:
+    ///
+    ///     wx = [0.30, -4.62, 3.76, -0.50, -6.63, ...]
+    ///     wy = [1.03,  4.36, -2.15, -4.41, -13.98, ...]
+    ///
+    /// The vertical pair carries -2.15 and -13.98 and they cancel: the fit split one signal
+    /// between two nearly identical columns with huge, opposite coefficients. The consequence is
+    /// arithmetic and it is severe: **a 1% change in one pupil moves the prediction 14% of the
+    /// screen**. That is why calibration could not reproduce its own points, reported 26-81%
+    /// error, and never passed.
+    ///
+    /// Rewriting the four columns as
+    ///
+    ///     mean = (left + right) / 2        the gaze signal, shared
+    ///     diff = (left - right) / 2        vergence and asymmetric noise
+    ///
+    /// is an invertible linear map, so the model is exactly as expressive — but now the two
+    /// directions are nearly orthogonal and carry very different amounts of signal. The common
+    /// one gets a moderate coefficient, the difference one gets almost none, and a noisy frame
+    /// can no longer be amplified into a screen-wide jump.
+    ///
+    /// Columns 0 and 5-11 are untouched, so the pose guard, the eyelid index and the
+    /// eye-versus-pose comparison keep working unchanged.
+    public static func orthogonalised(_ f: [Double]) -> [Double] {
+        guard f.count == count else { return f }
+        var out = f
+        let leftX = f[1], leftY = f[2], rightX = f[3], rightY = f[4]
+        out[1] = (leftX + rightX) / 2     // mean horizontal
+        out[2] = (leftY + rightY) / 2     // mean vertical
+        out[3] = (leftX - rightX) / 2     // horizontal disagreement
+        out[4] = (leftY - rightY) / 2     // vertical disagreement
+        return out
+    }
     /// Indices 1-4: ocular offsets. 5-10: head pose, translation, scale. 11: eyelid opening.
     /// The pose/translation block, as an explicit range rather than "the last six".
     ///
@@ -97,7 +140,19 @@ public struct Calibration: Codable, Sendable {
     public var error: Double = 1
     private enum CodingKeys: String, CodingKey { case wx, wy, error }
     public init() {}
+    /// Predicts from **raw** features, applying the eye-basis change on the way in.
+    ///
+    /// This is the public boundary and the only place the basis is applied. The fitting code
+    /// works on already-transformed rows and must call `predictOrthogonalised` instead: applying
+    /// the change twice corrupts the vector, and it did — `fitRobust` mapped its rows and then
+    /// `predict` mapped them again inside the Huber loop, so every weight collapsed and a
+    /// perfect fit reported 15% error.
     public func predict(_ f: [Double]) -> Point? {
+        predictOrthogonalised(FeatureLayout.orthogonalised(f))
+    }
+
+    /// The regression itself, on features already in the stored basis.
+    func predictOrthogonalised(_ f: [Double]) -> Point? {
         guard f.count == wx.count, !wx.isEmpty, f.allSatisfy(\.isFinite) else { return nil }
         // Coefficients are validated on load, but a finite-coefficient, large-magnitude model
         // can still overflow on a large feature. Returning a non-finite point would poison
@@ -118,7 +173,8 @@ public struct Calibration: Codable, Sendable {
 
     public var diagnostics: FitDiagnostics?
 
-    public mutating func fit(_ rows: [([Double],Point)], ridge: Double = 0.02, featurePenalties: [Double]? = nil) -> Bool {
+    public mutating func fit(_ rawRows: [([Double],Point)], ridge: Double = 0.02, featurePenalties: [Double]? = nil) -> Bool {
+        let rows = rawRows.map { (FeatureLayout.orthogonalised($0.0), $0.1) }
         guard rows.count >= 9, let n=rows.first?.0.count, n > 0, rows.allSatisfy({$0.0.count == n && $0.0.allSatisfy(\.isFinite)}) else { return false }
         if let featurePenalties, featurePenalties.count != n { return false }
         var a=Array(repeating:Array(repeating:0.0,count:n),count:n), bx=Array(repeating:0.0,count:n), by=bx
@@ -129,7 +185,7 @@ public struct Calibration: Codable, Sendable {
         }
         guard let x=Self.solve(a,bx), let y=Self.solve(a,by) else { return false }
         wx=x; wy=y
-        error=sqrt(rows.reduce(0){$0+pow(predict($1.0)!.distance($1.1),2)}/Double(rows.count))
+        error=sqrt(rows.reduce(0){$0+pow(predictOrthogonalised($1.0)!.distance($1.1),2)}/Double(rows.count))
         diagnostics = nil
         return true
     }
@@ -146,13 +202,14 @@ public struct Calibration: Codable, Sendable {
     /// `penaltyShape` gives the *relative* structure (intercept, eye regressors, pose
     /// regressors); the selected lambda scales it.
     public mutating func fitRobust(
-        _ rows: [([Double], Point)],
+        _ rawRows: [([Double], Point)],
         penaltyShape: [Double]? = nil,
         lambdaGrid: [Double] = [0.0002, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032],
         huberDelta: Double = 0.02,
         iterations: Int = 4,
         collectionWeights: [Double]? = nil
     ) -> Bool {
+        let rows = rawRows.map { (FeatureLayout.orthogonalised($0.0), $0.1) }
         guard rows.count >= 9,
               let n = rows.first?.0.count, n > 0,
               rows.allSatisfy({ $0.0.count == n && $0.0.allSatisfy(\.isFinite) && $0.1.x.isFinite && $0.1.y.isFinite })
@@ -207,7 +264,7 @@ public struct Calibration: Codable, Sendable {
             // Recompute Huber weights from the residuals of this fit.
             var changed = false
             for index in rows.indices {
-                let residual = self.predict(rows[index].0)?.distance(rows[index].1) ?? .infinity
+                let residual = self.predictOrthogonalised(rows[index].0)?.distance(rows[index].1) ?? .infinity
                 let weight = residual.isFinite ? min(1, huberDelta / max(residual, 1e-9)) : 0
                 if abs(weight - weights[index]) > 1e-4 { changed = true }
                 weights[index] = weight
@@ -220,7 +277,7 @@ public struct Calibration: Codable, Sendable {
               let solution = Self.solveWeighted(normal, n: n) else { return false }
         wx = solution.x
         wy = solution.y
-        error = sqrt(rows.reduce(0) { $0 + pow(predict($1.0)?.distance($1.1) ?? 1, 2) } / Double(rows.count))
+        error = sqrt(rows.reduce(0) { $0 + pow(predictOrthogonalised($1.0)?.distance($1.1) ?? 1, 2) } / Double(rows.count))
         let inliers = bestWeights.filter { $0 > 0.5 }.count
         diagnostics = FitDiagnostics(lambda: bestLambda,
                                      effectiveDegreesOfFreedom: bestDOF,

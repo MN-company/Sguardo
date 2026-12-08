@@ -4,10 +4,10 @@ import GazeCore
 /// Persists validated calibrations locally so the model improves/persists across launches
 /// and invalidates automatically when the algorithm version changes.
 struct SavedCalibration: Codable {
-    /// 8: the mapping gained a residual field (second stage) and the drift model became a
-    /// similarity transform. A v7 profile would load but would have no field, so it is refused
-    /// whole and the app asks for a calibration that can produce one.
-    static let currentAlgorithmVersion = 8
+    /// 9: the eye columns are stored in an orthogonalised basis (mean/difference instead of
+    /// left/right). The numbers in an older file *look* valid but mean something else: applying
+    /// them would silently predict the wrong place, so the whole profile is refused.
+    static let currentAlgorithmVersion = 9
     let algorithmVersion: Int
     let calibration: Calibration
     let baseline: [Double]
@@ -55,7 +55,7 @@ struct SavedCalibration: Codable {
         /// order, so a v7 profile keeps working until the next full calibration writes a v8.
         var legacyFilenames: [String] {
             let suffix = self == .vision ? "" : "-mediapipe"
-            return [7].map { "calibration\(suffix)-v\($0).json" }
+            return [].map { "calibration\(suffix)-v\($0).json" }
         }
     }
 
@@ -71,7 +71,7 @@ struct SavedCalibration: Codable {
     /// the pose guard are unchanged, so a v7 profile predicts exactly what it predicted before:
     /// refusing it would force eighty seconds of calibration to gain nothing. What a v7 profile
     /// lacks is the second stage, which is built on the next full calibration.
-    static let compatibleVersions: Set<Int> = [7, 8]
+    static let compatibleVersions: Set<Int> = [9]
 
     enum LoadFailure: Error, Equatable {
         /// Nothing on disk for this tracker.

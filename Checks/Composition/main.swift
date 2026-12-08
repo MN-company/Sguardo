@@ -250,7 +250,57 @@ private func checkSimulatedGaze(_ model: Model) {
     }
 
     model.setForeground(true)
+
+    // MARK: Pause during calibration (Space)
+    //
+    // The user asked for this because calibration is the most eye-tiring minute in the app and
+    // the only way out was Escape, which discarded everything. The tests below hold the two
+    // properties that make it a pause rather than a frozen screen: nothing accumulates while
+    // paused, and the half-collected point is not carried across the break.
+    do {
+        model.preferences.pursuitPhaseEnabled = false
+        model.beginCalibration()
+        model.calibrationPaused = false
+        let firstTarget = model.target
+        // Collect roughly half a point, then pause.
+        hold(firstTarget, frames: 25)
+        let progressBeforePause = model.calibrationProgress
+        precondition(progressBeforePause > 0, "samples accumulate before the pause")
+        model.toggleCalibrationPause()
+        precondition(model.calibrationPaused && model.calibrating,
+                     "Space pauses the calibration without leaving it")
+        precondition(model.calibrationProgress == 0, "the pause clears the progress of the point")
+        // Frames keep arriving while paused: they must not advance anything.
+        hold(firstTarget, frames: 90)
+        precondition(model.calibrationProgress == 0 && model.calibrating,
+                     "frames during the pause do not accumulate (progress \(model.calibrationProgress))")
+        precondition(model.index == 0 || model.validation,
+                     "a pause of three seconds does not complete the point it was on")
+        precondition(model.isPaused == false,
+                     "a calibration pause must not pause the keyboard state")
+        // Resume: the settle restarts, so the point takes its full time again.
+        model.toggleCalibrationPause()
+        precondition(!model.calibrationPaused && model.calibrationProgress == 0,
+                     "resuming restarts the settle instead of resuming a half-filled point")
+        precondition(model.target == firstTarget, "resuming keeps the same point")
+        // The settle is 0.6 s = 18 frames at 30 fps, so four frames cannot show progress yet:
+        // that would be asserting against the settle, not against the resume.
+        hold(firstTarget, frames: 25)
+        precondition(model.calibrationProgress > 0, "sampling resumes after the pause")
+        // Finish the calibration normally to leave the model usable for the rest of the suite.
+        let remaining = CalibrationQuality.calibrationGrid.count
+            + CalibrationQuality.targets.count + CalibrationQuality.compactExtraTargets.count + 4
+        for _ in 0..<remaining { frame(firstTarget) }
+        if model.calibrating { model.abortCalibration() }
+        model.calibrationPaused = false
+    }
+
     func calibrate(interruptCompact: Bool = false, missFirstRegion: Bool = false) {
+        // The moving phase is a real-time pursuit with its own four-second clock and a moving
+        // target; this driver replays a fixed grid at a synthetic frame rate. The phase is
+        // exercised directly in `Checks/main.swift`, so it is switched off here rather than
+        // simulated badly.
+        model.preferences.pursuitPhaseEnabled = false
         model.beginCalibration()
         // Enough iterations for the real grid plus verification plus the optional compact
         // pass. A hard-coded 15 silently stopped covering the case when the grid grew.
@@ -283,6 +333,7 @@ private func checkSimulatedGaze(_ model: Model) {
         }
     }
     model.started = true
+    model.preferences.pursuitPhaseEnabled = false
     model.beginCalibration()
     hold(model.target, frames: 80)
     precondition(model.index == 1 && model.rows.count == 1)
