@@ -39,6 +39,56 @@ def extract_result(status, result, detection):
     return (p + .5).tolist()
 
 
+class CoreMLInference:
+    """Replace only the pinned upstream infer_fn, retaining exact preprocessing.
+    Compare every real tensor against the original Keras inference. The replay's
+    processingMS excludes reference inference time; parity cost is separate.
+    No silent fallback: reject mismatch, malformed output or missing runtime.
+    """
+    def __init__(self, path, reference, compute='all'):
+        if sys.platform != 'darwin':
+            raise RuntimeError('Core ML requires macOS')
+        import coremltools as ct
+        import tensorflow as tf
+        self.tf, self.reference = tf, reference
+        units = ct.ComputeUnit.ALL if compute == 'all' else ct.ComputeUnit.CPU_ONLY
+        self.model = ct.models.MLModel(str(path), compute_units=units)
+        spec = self.model.get_spec().description
+        expected = {'image': (1,128,512,3), 'head_vector': (1,3), 'face_origin_3d': (1,3)}
+        actual = {v.name: tuple(v.type.multiArrayType.shape) for v in spec.input}
+        if actual != expected or len(spec.output) != 1:
+            raise ValueError('Core ML input/output contract mismatch')
+        self.output = spec.output[0].name
+        self.errors, self.core_ms, self.reference_ms = [], [], []
+        self.last_reference_ms = 0.
+
+    def __call__(self, **kwargs):
+        sample = {k: np.asarray(v, dtype=np.float32) for k,v in kwargs.items()}
+        start = time.perf_counter()
+        ref = np.asarray(self.reference(**kwargs), dtype=float)
+        self.last_reference_ms = (time.perf_counter()-start)*1000
+        start = time.perf_counter()
+        pred = np.asarray(self.model.predict(sample)[self.output], dtype=float)
+        ms = (time.perf_counter()-start)*1000
+        if ref.size != 2 or pred.size != 2 or not np.isfinite(ref).all() or not np.isfinite(pred).all():
+            raise ValueError('Invalid Core ML parity output')
+        error = float(np.max(np.abs(ref.reshape(2)-pred.reshape(2))))
+        if error > .001:
+            raise ValueError(f'Real-frame Core ML parity FAILED: {error} > .001')
+        self.errors.append(error); self.core_ms.append(ms); self.reference_ms.append(self.last_reference_ms)
+        return self.tf.convert_to_tensor(pred.reshape(1,2), dtype=self.tf.float32)
+
+    def report(self):
+        if not self.errors:
+            raise ValueError('No valid Core ML inference to compare')
+        def timing(values):
+            a = values[1:] or values
+            return {'median_ms': float(np.median(a)), 'p95_ms': float(np.percentile(a,95))}
+        return {'real_tensor_samples':len(self.errors), 'max_abs_error':max(self.errors),
+                'coreml_inference': timing(self.core_ms), 'keras_reference':timing(self.reference_ms),
+                'note':'Parity on identical local tensors, excludes preprocessing; compute placement not measured.'}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('video', type=Path); parser.add_argument('manifest', type=Path)
@@ -46,6 +96,9 @@ def main():
     parser.add_argument('--eye-model', type=Path); parser.add_argument('--eye-sha256')
     parser.add_argument('--face-model', type=Path); parser.add_argument('--face-sha256')
     parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--coreml-model', type=Path)
+    parser.add_argument('--coreml-compute', choices=('all','cpu'), default='all')
+    parser.add_argument('--parity-out', type=Path)
     a = parser.parse_args()
     root = a.upstream.resolve()
     if subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip() != UPSTREAM:
@@ -67,6 +120,12 @@ def main():
     config = WebEyeTrackConfig(blazegaze_mlp_fp=a.eye_model.resolve(),mediapipe_flm_model_fp=str(a.face_model.resolve()))
     config.kalman_config.enabled = False
     tracker = WebEyeTrack(config)
+    core = None
+    if a.coreml_model:
+        if a.parity_out is None or a.parity_out.exists():
+            raise ValueError('Core ML requires a new --parity-out path')
+        core = CoreMLInference(a.coreml_model, tracker.infer_fn, a.coreml_compute)
+        tracker.infer_fn = core
     # Upstream defaults to one face, hiding multi-face ambiguity. Require one detected face.
     tracker.face_landmarker.close()
     opts = vision.FaceLandmarkerOptions(base_options=mp.tasks.BaseOptions(model_asset_path=str(a.face_model.resolve())),
@@ -89,12 +148,17 @@ def main():
                 start = time.perf_counter()
                 # Match upstream mp.Image SRGB and documented RGB eye patch.
                 rgb = frame.to_ndarray(format='rgb24')
+                if core is not None: core.last_reference_ms = 0.
                 status,result,detection = tracker.process_frame(rgb)
                 features = extract_result(status,result,detection)
                 elapsed = (time.perf_counter()-start)*1000
+                if core is not None: elapsed = max(0.,elapsed-core.last_reference_ms)
                 if t < row['start']: continue
                 f.write(json.dumps(dict(frame=frame_id,time=t,fixation=i,phase=row['phase'],x=row['x'],y=row['y'],
                     processingMS=elapsed,features=features,quality=None),allow_nan=False)+'\n')
+        if core is not None:
+            with os.fdopen(os.open(a.parity_out,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'w') as f:
+                json.dump(core.report(),f,indent=2,allow_nan=False)
     finally:
         tracker.face_landmarker.close()
 
