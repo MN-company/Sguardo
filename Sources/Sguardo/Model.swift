@@ -40,6 +40,8 @@ struct Tile: Identifiable {
     @Published var preferences = InteractionPreferences()
     @Published var text = "" { didSet { cachedSuggestions = nil } }
     @Published var status = "Avvio locale…"
+    @Published var calibrationFailure: String?
+    @Published var calibrationFailureRates: [Double] = []
     @Published var gaze: Point?
     @Published var sigma = 0.15
     @Published var progress = 0.0
@@ -112,8 +114,9 @@ struct Tile: Identifiable {
     /// Enters a calibration stage, if a calibration is genuinely running.
     @discardableResult
     func enterCalibrationStage(_ stage: Activity.CalibrationStage) -> Bool {
+        let previous = machine.activity.stage
         let entered = machine.enter(stage)
-        if entered { advanceFrameFence() }
+        if entered { frameFence.advanceForStageChange(from: previous, to: stage, at: ProcessInfo.processInfo.systemUptime) }
         return entered
     }
 
@@ -308,6 +311,7 @@ struct Tile: Identifiable {
         preferences.longerDwell = defaults.bool(forKey: SguardoSettings.longerDwell)
         preferences.preferLargeTargets = defaults.bool(forKey: SguardoSettings.largeTargets)
         showDiagnostics = defaults.bool(forKey: SguardoSettings.showTracking)
+        contextSuggestionEnabled = !shadow && !demo && defaults.bool(forKey: SguardoSettings.contextSuggestion)
     }
     private let systemOne = SystemOneDecisionModel()
     var evidence = [[Double]]() { didSet { cachedSuggestions = nil } }
@@ -751,6 +755,7 @@ struct Tile: Identifiable {
     func abortCurrentFlow() {
         switch machine.activity {
         case .idle:
+            if calibrationFailure != nil { dismissCalibrationFailure() }
             return
         case .calibrating:
             abortCalibration()
@@ -759,6 +764,13 @@ struct Tile: Identifiable {
         case .motionCheck:
             cancelMotionCheck()
         }
+    }
+
+    func dismissCalibrationFailure() {
+        calibrationFailure = nil
+        calibrationFailureRates = []
+        page = "calibration"
+        status = "Calibrazione non utilizzabile. Ricalibra quando vuoi."
     }
 
     func abortCalibration() {
@@ -918,10 +930,8 @@ struct Tile: Identifiable {
 
     /// Restores exactly what the snapshot captured, both in memory and on disk.
     func restore(_ snapshot: RepairSnapshot) {
-        UserDefaults.standard.set(snapshot.snapPull, forKey: SguardoSettings.snapPull)
-        UserDefaults.standard.set(snapshot.snapEnabled, forKey: SguardoSettings.snapEnabled)
-        UserDefaults.standard.set(snapshot.preferLargeTargets, forKey: SguardoSettings.largeTargets)
-        UserDefaults.standard.set(snapshot.comfort, forKey: SguardoSettings.comfort)
+        // UserDefaults is authoritative: a temporary repair must not overwrite edits made
+        // in Settings while the repair was being measured.
         refreshSettings()
         DiagnosticLog.shared.info(.repair, "restored",
                                   ["snap_pull": snapPull, "snap": snapEnabled,
@@ -1068,13 +1078,13 @@ struct Tile: Identifiable {
 
     func receive(_ o: Observation?, frameStart: Double? = nil,
                  now: Double = ProcessInfo.processInfo.systemUptime) {
-        guard foreground else { return }
+        guard foreground, calibrationFailure == nil else { return }
         // A paused calibration consumes nothing: no sample, no deadline, no repair, no timer.
         // Checked before anything else on purpose. A break is a break — the camera and the
         // window stay live, and that is all. Leaving the watchdog or the compact-verification
         // deadline running would end the calibration while the user had their eyes closed.
         if calibrationPaused {
-            if let o { driftFilter.update(Point(0.5, 0.5), time: o.time) }
+            if let o { _ = driftFilter.update(Point(0.5, 0.5), time: o.time) }
             return
         }
         feedHealth(o, processingDelay: frameStart.map { now - $0 } ?? 0, now: now)

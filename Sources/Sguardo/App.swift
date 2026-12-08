@@ -189,7 +189,31 @@ struct Board: View {
                 // which was false during the guided test and the motion check — so those flows
                 // drew the keyboard and their target dot was never rendered. The app then said
                 // "look at each point" with nothing to look at.
-                if model.machine.activity.drawsStimulus {
+                if let failure = model.calibrationFailure {
+                    VStack(spacing: 20) {
+                        Text("Calibrazione non superata").font(.largeTitle.bold())
+                        Text(failure).font(.title2)
+                        Text(model.precision).font(.headline).multilineTextAlignment(.center)
+                        if model.calibrationFailureRates.count == 5 {
+                            let labels = ["Alto sinistra", "Alto destra", "Basso sinistra", "Basso destra", "Zona neutra"]
+                            ForEach(0..<5, id: \.self) { i in
+                                HStack {
+                                    Text(labels[i]).frame(width: 150, alignment: .leading)
+                                    ProgressView(value: model.calibrationFailureRates[i]).frame(width: 220)
+                                    Text(String(format: "%.0f%%", 100 * model.calibrationFailureRates[i])).monospacedDigit()
+                                }
+                            }
+                            Text("Soglia di copertura per zona: 60%.")
+                        }
+                        HStack(spacing: 24) {
+                            Button("Ricalibra") { model.beginCalibration() }.keyboardShortcut(.defaultAction)
+                            Button("Annulla") { model.dismissCalibrationFailure() }.keyboardShortcut(.cancelAction)
+                        }
+                        Text("Nessun riavvio automatico. Puoi leggere i risultati con calma.")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.machine.activity.drawsStimulus {
                     CalibrationOverlay(model: model, size: geo.size)
                 } else {
                     keyboardLayer(in: geo.size)

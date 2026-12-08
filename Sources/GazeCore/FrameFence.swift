@@ -10,6 +10,14 @@ public struct FrameFence: Sendable {
         guard time.isFinite, time >= notBefore else { return }
         notBefore = time; generation &+= 1
     }
+    /// Motion progress is presentation state, not a new sampling epoch. A 30 Hz
+    /// update must not reject every frame from a delayed camera.
+    public mutating func advanceForStageChange(from previous: Activity.CalibrationStage?,
+                                               to next: Activity.CalibrationStage, at time: Double) {
+        if previous == next { return }
+        if case .moving? = previous, case .moving = next { return }
+        advance(at: time)
+    }
     public func accepts(captureTime: Double) -> Bool {
         captureTime.isFinite && captureTime >= notBefore
     }

@@ -1,0 +1,7 @@
+# EXP-004 — Crash and calibration recovery
+
+Mac crash evidence: SIGABRT in DiagnosticLog.write, JSONSerialization on the diagnostics queue. The original invalid value was not retained. Both log writers now normalize non-finite and unsupported values to null before serializing and count them. Detailed logging is an explicit persistent opt-in. The motion clock previously advanced the camera fence every 33 ms, rejecting delayed frames. Motion progress no longer creates a frame epoch; real stage changes still do. The gain calculation is passed before sample cleanup and frame times are aligned to the stimulus start. Failed full verification displays a persistent result, and health monitoring no longer starts a full calibration automatically. The composition fixture now notices a changed target even when the retry sentinel and first compact index are both five. This is a candidate fix for the failed Mac integration test, not a confirmed pass.
+
+The settings repair no longer writes automatic retunes or stale repair snapshots to user defaults. Screen context is persistent only after explicit opt-in, disabled in demo and shadow. Resolution and per-session stats recording are unchanged. No raw diagnostics, images, or personal data are in this commit.
+
+Mac validation required: swift build; scripts/check.sh; scripts/check-composition.sh; gaze-bench --all. Then one shadow-mode calibration. Capture session summary including frame counts, region rates and any crash. No threshold relaxed; no human accuracy claimed.

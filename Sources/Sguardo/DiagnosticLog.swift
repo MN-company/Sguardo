@@ -1,5 +1,6 @@
 import Foundation
 import os
+import GazeCore
 
 /// Extensive local diagnostics, on by default.
 ///
@@ -53,10 +54,11 @@ public final class DiagnosticLog: @unchecked Sendable {
     /// correctly objected that automatic recording had grown to include gaze estimates and
     /// window titles. The default log keeps lifecycle, decisions and faults, which is what
     /// diagnosing a bug actually needs; the per-frame detail is a choice the user makes.
-    public private(set) var detailed = false
+    public static let detailedPreferenceKey = "setting.detailedDiagnostics"
+    public var detailed: Bool { UserDefaults.standard.bool(forKey: Self.detailedPreferenceKey) }
 
     public func setDetailed(_ enabled: Bool) {
-        detailed = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.detailedPreferenceKey)
         queue.async { [weak self] in
             self?.write(level: .info, category: .session, event: "detail_mode", ["enabled": enabled])
         }
@@ -111,9 +113,8 @@ public final class DiagnosticLog: @unchecked Sendable {
 
     public func log(_ level: Level, _ category: Category, _ event: String,
                     _ fields: [String: Any] = [:], file: String = #fileID, line: Int = #line) {
-        guard level.rank >= minimumLevel.rank else { return }
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, level.rank >= self.minimumLevel.rank || (level == .debug && self.detailed) else { return }
             var payload = fields
             payload["event"] = event
             payload["category"] = category.rawValue
@@ -164,7 +165,7 @@ public final class DiagnosticLog: @unchecked Sendable {
     }
 
     private func write(_ payload: [String: Any]) {
-        guard var line = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
+        guard var line = SafeDiagnosticJSON.encode(payload) else { return }
         line.append(10)
         if bytesWritten + line.count > Self.bytesPerFile {
             rotateIfNeeded()

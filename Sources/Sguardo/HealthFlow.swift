@@ -34,7 +34,7 @@ extension Model {
         guard health.shouldRepair(now: now) else { return }
         // Never repair in the middle of a word: the user would lose the thread and the
         // calibration samples would be taken while they are still reacting.
-        guard !calibrating, !motionActive, driftAnchor == nil,
+        guard isReady, calibrationFailure == nil, !calibrating, !motionActive, !guidedActive, driftAnchor == nil,
               pending.isEmpty, page != "confirm" else { return }
         let report = health.report()
         guard let action = repairPlanner.next(for: report) else {
@@ -83,8 +83,7 @@ extension Model {
             beginDriftCheck()
             status = "Segnale disturbato: verifico la deriva su due punti."
         case .recalibrate:
-            beginCalibration()
-            status = "Segnale deteriorato: ricalibro. Puoi annullare con Esc."
+            status = "Segnale deteriorato: consigliata una nuova calibrazione da Sistema. Non parte automaticamente."
         case .retryCamera:
             showRetryTile = true
             camera.retryManually()
@@ -122,7 +121,8 @@ extension Model {
         ])
         if improved {
             // The change earned its place: persist it, so it survives a relaunch.
-            if action == .retuneSnap { commitSnapPull() }
+            // A successful automatic adjustment remains session-local. Only an explicit
+            // change in Settings persists.
             repairSnapshot = nil
         } else if let snapshot = repairSnapshot {
             // Restore the exact values captured before the repair, in memory and on disk.

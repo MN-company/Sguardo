@@ -13,6 +13,9 @@ extension Model {
             ])
             return
         }
+        calibrationFailure = nil
+        calibrationFailureRates = []
+        precision = "Non misurata"
         DiagnosticLog.shared.info(.calibration, "begin",
                                   ["grid": CalibrationQuality.calibrationGrid.count,
                                    "verification": CalibrationQuality.targets.count,
@@ -127,29 +130,17 @@ extension Model {
         }
     }
 
-    /// A delayed retry that respects whatever the user did in the meantime.
-    ///
-    /// All three retry sites slept and then called `beginCalibration()` unconditionally. If the
-    /// user pressed "Ricalibra" during the wait, the retry arrived at a machine already inside a
-    /// calibration and was **refused in silence** — the same class of bug as the "restarts in 4
-    /// seconds" that never came. This helper checks the state it finds and says what it did.
-    ///
-    /// A retry is also abandoned if the user has moved on deliberately: if a calibration or a
-    /// diagnostic is running, that is the newer instruction and it wins.
-    private func scheduleRetry(after seconds: Double, reason: String) {
+    /// Retain the failure for inspection. Only an explicit user action can start another
+    /// full calibration; failed verification must never unlock the keyboard.
+    private func presentCalibrationFailure(reason: String) {
         calibrationRetry?.cancel()
-        calibrationRetry = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-            guard let self else { return }
-            guard self.machine.activity == .idle else {
-                DiagnosticLog.shared.info(.calibration, "retry_skipped", [
-                    "reason": reason, "current": self.machine.activity.label
-                ])
-                return
-            }
-            DiagnosticLog.shared.info(.calibration, "retry_fired", ["reason": reason])
-            self.beginCalibration()
-        }
+        calibrationRetry = nil
+        compactVerificationDeadline = nil
+        calibrationFailure = reason
+        layout = .unavailable
+        page = "calibration"
+        status = "Calibrazione non superata. Riprova quando vuoi."
+        DiagnosticLog.shared.info(.calibration, "calibration_failure_presented", ["reason": reason])
     }
 
     /// Index of the largest residual; separated so the condition above reads as prose.
@@ -323,7 +314,7 @@ extension Model {
         ])
         resetTracking()
         // Leave the drift stage through the machine, which states what the mapping is worth.
-        if let correction {
+        if correction != nil {
             finishDriftActivity(success: true)
         } else if checkingSavedCalibration, driftAttempts < 2 {
             // A single failed check is a blink or a posture shift, not a broken mapping. Stay
@@ -355,8 +346,7 @@ extension Model {
             ])
             page = "root"
         } else if checkingSavedCalibration {
-            beginCalibration()
-            status = "La calibrazione salvata non regge due verifiche. Avvio quella completa."
+            presentCalibrationFailure(reason: "La calibrazione salvata non ha superato la verifica rapida")
         } else {
             status = "Verifica deriva non riuscita. Riprova o esegui una calibrazione completa."
             page = "calibration"
@@ -508,7 +498,7 @@ extension Model {
             ])
             status = "La calibrazione non converge: la rifaccio da capo."
             endCalibrationActivity(savedMappingAvailable: false)
-            scheduleRetry(after: 3, reason: "fit non convergente")
+            presentCalibrationFailure(reason: "fit non convergente")
             return true
         }
         guard rows.count == rowWeights.count, rows.count == rowPoseMeasured.count,
@@ -516,7 +506,7 @@ extension Model {
               rowPoseMeasured.allSatisfy({ $0 == firstPose }) else {
             status = "Campioni incompatibili: ricalibrazione necessaria."
             endCalibrationActivity(savedMappingAvailable: false)
-            scheduleRetry(after: 3, reason: "fit metadata mismatch")
+            presentCalibrationFailure(reason: "fit metadata mismatch")
             return true
         }
         let penalties = FeatureLayout.penalties()
@@ -542,7 +532,7 @@ extension Model {
                                         collectionWeights: keptWeights) else {
                 status = "Calibrazione fallita"
                 endCalibrationActivity(savedMappingAvailable: false)
-                scheduleRetry(after: 3, reason: "fit fallito")
+                presentCalibrationFailure(reason: "fit fallito")
                 return true
             }
         } else if dropped > 0 {
@@ -551,14 +541,14 @@ extension Model {
             status = "Troppi punti raccolti in movimento (\(dropped) su \(rows.count)): la calibrazione non è affidabile."
             calibrationMessage = "Restiamo fermi mentre il punto è fermo. Riprovo tra poco."
             endCalibrationActivity(savedMappingAvailable: false)
-            scheduleRetry(after: 5, reason: "punti instabili, troppi da scartare")
+            presentCalibrationFailure(reason: "punti instabili, troppi da scartare")
             return true
         } else {
             guard calibration.fitRobust(rows, penaltyShape: penalties,
                                         collectionWeights: rowWeights) else {
                 status = "Calibrazione fallita"
                 endCalibrationActivity(savedMappingAvailable: false)
-                scheduleRetry(after: 3, reason: "fit fallito")
+                presentCalibrationFailure(reason: "fit fallito")
                 return true
             }
         }
@@ -602,7 +592,7 @@ extension Model {
             ])
             retriedFitPoint = nil
             endCalibrationActivity(savedMappingAvailable: false)
-            scheduleRetry(after: 5, reason: "mappa degenere")
+            presentCalibrationFailure(reason: "mappa degenere")
 
             return true
         }
@@ -638,7 +628,7 @@ extension Model {
         }
         guard residuals.count == rows.count else {
             endCalibrationActivity(savedMappingAvailable: false)
-            scheduleRetry(after: 3, reason: "residui non calcolabili")
+            presentCalibrationFailure(reason: "residui non calcolabili")
             return true
         }
         let sortedResiduals = residuals.sorted()
@@ -693,7 +683,7 @@ extension Model {
                                        ["got": baseline.count, "expected": FeatureLayout.count])
             status = "Calibrazione incompatibile con questa versione: ricalibra."
             endCalibrationActivity(savedMappingAvailable: false)
-            scheduleRetry(after: 3, reason: "baseline incompatibile")
+            presentCalibrationFailure(reason: "baseline incompatibile")
             return true
         }
         // The calibration exists now. Measure the movement against it, then verify.
@@ -801,12 +791,13 @@ extension Model {
             "worst_error": (quality?.worstError ?? 1),
             "worst_jitter": (quality?.worstJitter ?? 1),
             "worst_hit_rate": (quality?.worstRegionHitRate ?? 0),
+            "region_hit_rates": quality?.regionHitRates ?? [],
             "fit_error": trainingRMSE ?? -1,
             "rows": rows.count
         ])
         guard layout != .unavailable && supportsEyes else {
             if layout == .unavailable {
-                status = "Calibrazione non superata. Nuova calibrazione tra 4 secondi."
+                status = "Calibrazione non superata."
                 if let quality, quality.worstRegionHitRate < 0.60 {
                     let names = ["Alto a sinistra", "Alto a destra", "Basso a sinistra", "Basso a destra", "Zona neutra"]
                     let weakest = quality.weakestRegionIndex
@@ -817,7 +808,7 @@ extension Model {
                     calibrationMessage = precision + " • tieni lo sguardo fermo sul punto"
                 }
             } else {
-                status = "Segnale degli occhi insufficiente. Nuova calibrazione tra 4 secondi."
+                status = "Segnale degli occhi insufficiente."
                 calibrationMessage = "Guarda i punti muovendo solo gli occhi. Tieni la testa ferma, se puoi."
             }
             // The retry must close the failed flow *before* starting the new one. The first
@@ -826,7 +817,8 @@ extension Model {
             // the app sat on "nuova calibrazione tra 4 secondi" for ever. That is the exact
             // failure the user reported as "I cannot get past the calibration".
             endCalibrationActivity(savedMappingAvailable: false)
-            scheduleRetry(after: 4, reason: "calibrazione non superata")
+            calibrationFailureRates = quality?.regionHitRates ?? []
+            presentCalibrationFailure(reason: supportsEyes ? "Verifica delle zone non superata" : "Segnale oculare insufficiente")
             return
         }
         // The one place a calibration becomes usable. The machine states it, so no other path

@@ -16,6 +16,7 @@ enum SguardoSettings {
     static let eyeRefinement = "setting.eyeRefinement"
     static let whiteCalibration = "setting.whiteCalibration"
     static let showTracking = "setting.showTracking"
+    static let contextSuggestion = "setting.contextSuggestion"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -28,7 +29,8 @@ enum SguardoSettings {
             acceptMultipleFaces: false,
             eyeRefinement: true,
             whiteCalibration: true,
-            showTracking: false
+            showTracking: false,
+            contextSuggestion: false
         ])
     }
 }
@@ -278,8 +280,9 @@ struct SettingsView: View {
                 Toggle("Suggerisci la continuazione della frase", isOn: Binding(
                     get: { model.contextSuggestionEnabled },
                     set: { value in
-                        model.contextSuggestionEnabled = value
-                        if value {
+                        model.contextSuggestionEnabled = value && !model.demo && !model.shadow
+                        if !model.demo && !model.shadow { UserDefaults.standard.set(value, forKey: SguardoSettings.contextSuggestion) }
+                        if model.contextSuggestionEnabled {
                             model.status = "Leggo la finestra davanti solo quando scrivi. macOS chiederà il permesso Registrazione schermo."
                         } else {
                             model.clearConversationContext()
@@ -331,7 +334,7 @@ struct SettingsView: View {
                     get: { DiagnosticLog.shared.detailed },
                     set: { DiagnosticLog.shared.setDetailed($0) }
                 ))
-                Text("Off per default. Quando è attivo il log include misure per ogni fotogramma e le coordinate stimate: più utile per un bug, più dati sul disco. Il log normale registra avvii, decisioni, guasti e riparazioni.")
+                Text("Off per default. La scelta resta memorizzata. Quando è attivo il log include misure per ogni fotogramma e le coordinate stimate: più utile per un bug, più dati sul disco. Il log normale registra avvii, decisioni, guasti e riparazioni.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("Apri il log di questa sessione") {
                     if let url = DiagnosticLog.shared.currentLogURL { NSWorkspace.shared.open(url) }

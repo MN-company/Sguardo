@@ -334,7 +334,7 @@ private func checkSimulatedGaze(_ model: Model) {
             // constants so raising the sample count does not silently break the harness.
             let framesPerPoint = Int((CalibrationQuality.settleSeconds + Double(CalibrationQuality.samplesPerPoint) / 30.0) * 30) + 20
             for frameNumber in 0..<framesPerPoint {
-                guard model.calibrating, model.index == index, model.validation == validating, model.residualSelectionComplete == selectionComplete else { break }
+                guard model.calibrating, model.index == index, model.validation == validating, model.residualSelectionComplete == selectionComplete, model.target == target else { break }
                 if frameNumber == framesPerPoint / 2 {
                     time += 0.15
                     model.receive(nil, now: time)
@@ -405,7 +405,7 @@ private func checkSimulatedGaze(_ model: Model) {
                  && model.rows.count == CalibrationQuality.calibrationGrid.count,
                  "One weak verification point must be retested without refitting")
     precondition(!model.calibrating && model.layout == .compact && model.page == "root",
-                 "Calibration and independent validation should unlock compact layout")
+                 "Calibration and independent validation should unlock compact layout: layout=\(model.layout) precision=\(model.precision) status=\(model.status) targets=\(model.targets.count) fixations=\(model.validationFixations.count)")
 
     // Motion check routing (audit A2): with a real calibration in place, a sample must reach
     // exactly one destination. The dispatch order used to let the calibration branch swallow

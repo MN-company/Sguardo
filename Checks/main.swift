@@ -2169,4 +2169,23 @@ do {
     check(f.generation == 1 && !f.accepts(captureTime: 9), "frame generation cannot move backwards")
     check(!f.accepts(captureTime: .nan), "non-finite capture timestamp rejected")
 }
+do {
+    let bad: [String: Any] = ["nan": Double.nan, "positive": Double.infinity,
+                              "negative": -Double.infinity, "nested": ["list": [1.0, Double.nan]],
+                              "unsupported": Date(), "valid": true, "finite": 0.42]
+    let encoded = SafeDiagnosticJSON.encode(bad)
+    let object = encoded.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    check(object != nil, "crash regression: invalid diagnostic payload still encodes")
+    check(object?["nan"] is NSNull && object?["positive"] is NSNull && object?["negative"] is NSNull, "diagnostics replace non-finite numbers with null")
+    check((object?["invalid_json_values"] as? Int) == 5 && object?["unsupported"] is NSNull, "diagnostics count nested and unsupported values")
+    check((object?["valid"] as? Bool) == true && (object?["finite"] as? Double) == 0.42, "diagnostics preserve valid fields")
+    var fence = FrameFence()
+    fence.advanceForStageChange(from: .grid(point: 49, total: 50), to: .moving(progress: 0), at: 100)
+    for i in 1...30 {
+        fence.advanceForStageChange(from: .moving(progress: Double(i-1)/30), to: .moving(progress: Double(i)/30), at: 100 + Double(i)/30)
+    }
+    check(fence.generation == 1 && fence.accepts(captureTime: 100.85), "motion progress does not discard 150 ms delayed frames")
+    fence.advanceForStageChange(from: .moving(progress: 1), to: .verifying(point: 0, total: 5), at: 101)
+    check(!fence.accepts(captureTime: 100.99) && fence.accepts(captureTime: 101), "new verification stage fences old motion frames")
+}
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

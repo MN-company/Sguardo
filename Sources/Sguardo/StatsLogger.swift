@@ -1,4 +1,5 @@
 import Foundation
+import GazeCore
 
 /// Optional local diagnostic log. Never captures images, landmarks or composed text.
 @MainActor final class StatsLogger {
@@ -33,7 +34,7 @@ import Foundation
         var payload = fields
         payload["event"] = event
         payload["ts"] = iso.string(from: Date())
-        guard var line = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
+        guard var line = SafeDiagnosticJSON.encode(payload) else { return }
         line.append(10)
         guard line.count <= Self.byteLimit - bytesWritten else {
             bytesWritten = Self.byteLimit

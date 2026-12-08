@@ -100,7 +100,10 @@ extension Model {
         // from the frame timestamp. Two clocks drift apart by the frame age, and the sampling
         // window then lands where it should not — measured, the phase recorded zero samples
         // while receiving frames, which is indistinguishable from a camera failure in the log.
-        let elapsed = time - (pursuitStart ?? time)
+        // Camera capture time and stimulus clock share host uptime. Align to the actual
+        // stimulus start, not the delayed first frame.
+        let elapsed = time - pursuitStartedAt
+        guard elapsed >= 0, elapsed < MotionCheck.saccadeDuration else { return }
         let index = min(MotionCheck.saccadePoints.count - 1,
                         Int(elapsed / MotionCheck.saccadeHop))
         let point = MotionCheck.saccadePoints[index]
@@ -146,7 +149,7 @@ extension Model {
             "gain": round(measuredGain * 10000) / 10000,
             "agreement": round(result.agreement * 10000) / 10000
         ])
-        applySaccadeCorrection(result)
+        applySaccadeCorrection(result, gain: measuredGain)
         // The fit already ran before this pass, so continue straight to the independent
         // verification. Calling `refitCalibration` again would refit *after* the gain correction
         // and then try to start the pass a second time.
@@ -161,8 +164,7 @@ extension Model {
     /// Gain: a mapping that under-shoots by 8% can be divided by 0.92, and it is *corrected*
     /// rather than merely reported. Bounded hard, because a bad pass (the user looked away, a
     /// blink) produces a gain near zero and dividing by it would be catastrophic.
-    private func applySaccadeCorrection(_ result: MotionCheck.SaccadeResult) {
-        let gain = saccadeGainEstimate()
+    private func applySaccadeCorrection(_ result: MotionCheck.SaccadeResult, gain: Double) {
         var notes: [String] = []
         if result.isValid {
             if result.latency > 0.09 {
