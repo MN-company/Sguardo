@@ -256,6 +256,9 @@ struct Tile: Identifiable {
     var compactVerificationDeadline: Double?
     var recheckingSavedCalibration = false
     var driftTimeout: Task<Void, Never>?
+    /// How many consecutive drift checks have been attempted in this session. A failed check
+    /// retries once before the app asks for a full calibration.
+    var driftAttempts = 0
     var driftAnchor: Int?
     var driftSamples: [Point] = []
     /// Samples for each drift anchor in turn; three anchors are needed for the witness check.
@@ -505,6 +508,7 @@ struct Tile: Identifiable {
         driftTimeout?.cancel()
         driftTimeout = nil
         driftAnchor = nil
+        driftAttempts = 0
         compactVerificationDeadline = nil
         recheckingSavedCalibration = false
         resetTracking()

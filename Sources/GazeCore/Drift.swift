@@ -126,9 +126,4 @@ public enum DriftCheck {
         guard offset.distance(Point(0, 0)) <= 0.10 else { return nil }
         return offset
     }
-
-    private static func stableMean(_ samples: [Point]) -> Point? {
-        guard let centre = robustCentre(samples) else { return nil }
-        return centre
-    }
 }

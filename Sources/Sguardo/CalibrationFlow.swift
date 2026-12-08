@@ -12,6 +12,7 @@ extension Model {
         driftTimeout = nil
         driftAnchor = nil
         recheckingSavedCalibration = false
+        driftAttempts = 0
         firstAnchorSamples.removeAll()
         driftTransform = .identity
         residualField = nil
@@ -60,9 +61,22 @@ extension Model {
         firstAnchorSamples.removeAll()
         driftAnchors.removeAll()
         calibrating = true
+        driftAttempts += 1
         showDriftTarget(0)
+        armDriftTimeout()
+    }
+
+    /// Restarts the watchdog for the *current* anchor.
+    ///
+    /// It used to be a single 15-second deadline for all three fixations. Each one needs 0.6 s
+    /// settle plus 30 samples at 30 fps = 1.6 s, so three is under 6 s — but any dropped frame,
+    /// any blink, and the deadline expired while the user was still on the first point. Then a
+    /// *failed* drift check threw away a working calibration and started the full eighty
+    /// seconds. A per-anchor watchdog measures the thing that can actually stall.
+    private func armDriftTimeout() {
+        driftTimeout?.cancel()
         driftTimeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
             self?.finishDriftCheck(nil)
         }
     }
@@ -90,6 +104,7 @@ extension Model {
         if driftAnchor! + 1 < DriftCheck.targets.count {
             driftAnchor! += 1
             showDriftTarget(driftAnchor!)
+            armDriftTimeout()
         } else {
             finishDriftCheck(DriftCheck.transform(first: driftAnchors[0],
                                                   second: driftAnchors[1],
@@ -123,9 +138,16 @@ extension Model {
                 "tx": correction.tx, "ty": correction.ty
             ])
             page = "root"
+        } else if checkingSavedCalibration, driftAttempts < 2 {
+            // One retry before asking for eighty seconds of calibration. A single failed check
+            // is usually a blink, a lane change of posture, or the user looking at the dot a
+            // moment too late — not a broken mapping. The first version went straight to a full
+            // calibration, which is the most expensive possible response to a two-second slip.
+            status = "Verifica non riuscita. Riprovo una volta: guarda ogni punto e tieni la testa ferma."
+            beginDriftCheck(checkingSavedCalibration: true)
         } else if checkingSavedCalibration {
             beginCalibration()
-            status = "La calibrazione salvata non regge. Avvio quella completa."
+            status = "La calibrazione salvata non regge due verifiche. Avvio quella completa."
         } else {
             readiness = .needsCalibration
             status = "Verifica deriva non riuscita. Riprova o esegui una calibrazione completa."
