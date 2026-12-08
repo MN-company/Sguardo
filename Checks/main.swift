@@ -2136,7 +2136,8 @@ check(!p0Invalid.fitRobust(p0Rows, collectionWeights: Array(repeating: 0, count:
 check(CalibrationQuality.residualSelectionTargets.allSatisfy { p in
     !CalibrationQuality.calibrationGrid.contains(p) && !CalibrationQuality.targets.contains(p) && !CalibrationQuality.compactExtraTargets.contains(p)
 }, "P0 model selection targets are distinct from training and final verification")
-check(CalibrationMapping.correct(Point(0.4, 0.6), gain: 1.1, field: nil).distance(Point(0.44, 0.66)) < 1e-12, "P0 shared fixed mapping applies measured gain")
+check(CalibrationMapping.correct(Point(0.4, 0.6), gain: 1.1, field: nil).distance(Point(0.39, 0.61)) < 1e-12, "P0 shared fixed mapping applies centered gain")
+check(CalibrationMapping.correct(Point(0.5, 0.5), gain: 1.1, field: nil) == Point(0.5, 0.5), "gain preserves board center")
 do {
     var paired = PairedTrackerCalibration()
     func sample(_ p: Point, _ t: Double) -> Observation {

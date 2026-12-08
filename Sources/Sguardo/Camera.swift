@@ -30,6 +30,13 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let arguments: [String]
     private let preferredRuntime: URL?
     private let preferredHeight: Int
+    private let visionRefinement: Bool
+    private let visionPose: Bool
+    private let visionLargestFace: Bool
+    var profileFingerprint: String {
+        if usesExperimentalIris { return "mediapipe-c-1.3.0/feature12/height=\(preferredHeight)" }
+        return "vision/feature12/height=\(preferredHeight)/refine=\(visionRefinement)/pose=\(visionPose)/largest=\(visionLargestFace)"
+    }
 
     /// Where the experimental runtime lives. Inside the bundle first (that is what a user
     /// actually has installed), then next to the project for a `swift run` session.
@@ -50,6 +57,10 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         self.arguments = arguments
         dualTrackerRequested = arguments.contains("--dual-tracker-shadow")
+        let defaults = UserDefaults.standard
+        visionRefinement = defaults.object(forKey: Self.eyeRefinementKey) == nil ? true : defaults.bool(forKey: Self.eyeRefinementKey)
+        visionPose = defaults.bool(forKey: VisionLandmarks.poseFromRectanglesKey)
+        visionLargestFace = !arguments.contains("--dual-tracker-shadow") && defaults.bool(forKey: Self.multiFacePreferenceKey)
         if let i = arguments.firstIndex(of: "--capture-size"), arguments.indices.contains(i+1),
            let h = Int(arguments[i+1]), [480,720,1080].contains(h) { preferredHeight = h }
         else { preferredHeight = 720 }
@@ -351,12 +362,12 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let observation: Observation?
         let coarse = VisionLandmarks.observation(
             in: buffer, time: t,
-            preferLargestFace: UserDefaults.standard.bool(forKey: Self.multiFacePreferenceKey),
-            poseFromRectangles: UserDefaults.standard.bool(forKey: VisionLandmarks.poseFromRectanglesKey)
+            preferLargestFace: visionLargestFace,
+            poseFromRectangles: visionPose
         )
         // Second pass on a tight, upscaled crop of the eyes. It can only add detail:
         // if it finds nothing usable the coarse observation is returned unchanged.
-        if let coarse, UserDefaults.standard.bool(forKey: Self.eyeRefinementKey) {
+        if let coarse, visionRefinement {
             let refined = RefinedLandmarks.refine(face: coarse, in: buffer, time: t)
             observation = refined.observation
             lastRefinement = refined.refined

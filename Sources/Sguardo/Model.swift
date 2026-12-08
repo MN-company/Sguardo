@@ -506,7 +506,7 @@ struct Tile: Identifiable {
         // could run for days without ever being able to write into another app, with no signal
         // beyond a line of text nobody had opened the menu to read.
         requestAccessibilityOnce()
-        if let profile = activeCalibrationProfile, let saved = CalibrationStore.load(profile) {
+        if let profile = activeCalibrationProfile, let saved = CalibrationStore.load(profile, expectedFingerprint: camera.profileFingerprint) {
             calibration = saved.calibration
             baseline = saved.baseline
             layout = saved.layout
@@ -523,13 +523,15 @@ struct Tile: Identifiable {
             // Say why the saved calibration is not being used. Silently recalibrating is
             // what makes people think the app forgot their setup for no reason.
             if let profile = activeCalibrationProfile {
-                switch CalibrationStore.loadResult(profile) {
+                switch CalibrationStore.loadResult(profile, expectedFingerprint: camera.profileFingerprint) {
                 case .failure(.oldVersion(let version)):
                     pendingLoadNotice = "La calibrazione salvata (versione \(version)) non è compatibile con questa build. Ricalibro."
                 case .failure(.corrupt):
                     pendingLoadNotice = "La calibrazione salvata è danneggiata. Ricalibro."
                 case .failure(.unreadable):
                     pendingLoadNotice = "Impossibile leggere la calibrazione salvata. Controlla i permessi."
+                case .failure(.configurationChanged):
+                    pendingLoadNotice = "Il tracker è configurato diversamente. Serve una nuova calibrazione."
                 case .failure(.missing):
                     pendingLoadNotice = nil
                 case .success:
@@ -851,7 +853,7 @@ struct Tile: Identifiable {
         // Leaving a calibration always states what the mapping is worth afterwards, from one
         // place. Reading the disk here and setting `readiness` separately is how an aborted
         // calibration could leave selection enabled on a stale profile.
-        let saved = activeCalibrationProfile.flatMap { CalibrationStore.load($0) }
+        let saved = activeCalibrationProfile.flatMap { CalibrationStore.load($0, expectedFingerprint: camera.profileFingerprint) }
         endCalibrationActivity(savedMappingAvailable: saved != nil)
         if let saved {
             calibration = saved.calibration
@@ -1176,7 +1178,7 @@ struct Tile: Identifiable {
         if let frameStart, now - frameStart >= 0.25 { result = .late }
         guard let o, o.quality >= 0.55, (0..<0.25).contains(now - o.time),
               !o.features.isEmpty, o.features.allSatisfy(\.isFinite) else {
-            if compareDecoders && isReady && !calibrating { shadowMissing += 1; streamingDecoder.noteMissing(time: frameStart ?? now) }
+            if compareDecoders && isReady && !calibrating { shadowMissing += 1; streamingDecoder.noteMissing(time: frameStart ?? now); fusedDecoder.noteMissing(time: frameStart ?? now) }
             handleTrackingGap(now: now)
             return
         }

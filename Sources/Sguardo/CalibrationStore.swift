@@ -8,7 +8,8 @@ struct SavedCalibration: Codable {
     /// 9: the eye columns are stored in an orthogonalised basis (mean/difference instead of
     /// left/right). The numbers in an older file *look* valid but mean something else: applying
     /// them would silently predict the wrong place, so the whole profile is refused.
-    static let currentAlgorithmVersion = 10
+    // v11: centered gain and extractor configuration fingerprint.
+    static let currentAlgorithmVersion = 11
     let algorithmVersion: Int
     let calibration: Calibration
     let baseline: [Double]
@@ -20,6 +21,7 @@ struct SavedCalibration: Codable {
     var residualField: ResidualSurface?
     var pursuitGainFactor: Double?
     var trainingRMSE: Double?
+    var extractorFingerprint: String?
 
     var layout: CalibrationQuality.Layout {
         switch layoutRaw {
@@ -31,13 +33,15 @@ struct SavedCalibration: Codable {
 
     init(calibration: Calibration, baseline: [Double], layout: CalibrationQuality.Layout,
          precision: String, residualField: ResidualSurface? = nil,
-         pursuitGainFactor: Double? = nil, trainingRMSE: Double? = nil) {
+         pursuitGainFactor: Double? = nil, trainingRMSE: Double? = nil,
+         extractorFingerprint: String? = nil) {
         self.algorithmVersion = Self.currentAlgorithmVersion
         self.calibration = calibration
         self.baseline = baseline
         self.residualField = residualField
         self.pursuitGainFactor = pursuitGainFactor
         self.trainingRMSE = trainingRMSE
+        self.extractorFingerprint = extractorFingerprint
         switch layout {
         case .compact: self.layoutRaw = "compact"
         case .spacious: self.layoutRaw = "spacious"
@@ -61,7 +65,7 @@ struct SavedCalibration: Codable {
         /// order, so a v7 profile keeps working until the next full calibration writes a v8.
         var legacyFilenames: [String] {
             let suffix = self == .vision ? "" : "-mediapipe"
-            return [9].map { "calibration\(suffix)-v\($0).json" }
+            return [10, 9].map { "calibration\(suffix)-v\($0).json" }
         }
     }
 
@@ -77,7 +81,7 @@ struct SavedCalibration: Codable {
     /// the pose guard are unchanged, so a v7 profile predicts exactly what it predicted before:
     /// refusing it would force eighty seconds of calibration to gain nothing. What a v7 profile
     /// lacks is the second stage, which is built on the next full calibration.
-    static let compatibleVersions: Set<Int> = [10]
+    static let compatibleVersions: Set<Int> = [11]
 
     enum LoadFailure: Error, Equatable {
         /// Nothing on disk for this tracker.
@@ -87,16 +91,17 @@ struct SavedCalibration: Codable {
         /// Decoded but fails a sanity check.
         case corrupt
         case unreadable
+        case configurationChanged
     }
 
     /// Same validation as `load`, but the reason is returned instead of swallowed, so the
     /// UI can explain "saved calibration is from an older version" instead of silently
     /// restarting a full calibration with no message.
-    static func loadResult(_ profile: Profile) -> Result<SavedCalibration, LoadFailure> {
+    static func loadResult(_ profile: Profile, expectedFingerprint: String? = nil) -> Result<SavedCalibration, LoadFailure> {
         // Only a *missing* current file is worth falling back from. A corrupt one is a real
         // problem the user should be told about, not papered over with an older profile that
         // may describe the same geometry and may not.
-        let current = loadOne(filename: profile.filename)
+        let current = loadOne(filename: profile.filename, expectedFingerprint: expectedFingerprint)
         if !current.isMissing {
             return current
         }
@@ -105,7 +110,7 @@ struct SavedCalibration: Codable {
         // a stage that is optional. It is promoted on read, so this path is walked once.
         var sawOldVersion: Int?
         for legacy in profile.legacyFilenames {
-            switch loadOne(filename: legacy) {
+            switch loadOne(filename: legacy, expectedFingerprint: expectedFingerprint) {
             case .success(let saved):
                 save(saved, for: profile)
                 return .success(saved)
@@ -113,6 +118,8 @@ struct SavedCalibration: Codable {
                 sawOldVersion = version
             case .failure(.unreadable):
                 return .failure(.unreadable)
+            case .failure(.configurationChanged):
+                return .failure(.configurationChanged)
             case .failure(.corrupt), .failure(.missing):
                 continue
             }
@@ -125,7 +132,7 @@ struct SavedCalibration: Codable {
     ///
     /// `nil` never happens in practice; the optional keeps the caller honest about the one
     /// case that matters ("there is no file"), which is different from "there is a bad file".
-    private static func loadOne(filename: String) -> Result<SavedCalibration, LoadFailure> {
+    private static func loadOne(filename: String, expectedFingerprint: String?) -> Result<SavedCalibration, LoadFailure> {
         guard let directory else { return .failure(.missing) }
         let url = directory.appendingPathComponent(filename)
         let data: Data
@@ -144,6 +151,7 @@ struct SavedCalibration: Codable {
         guard compatibleVersions.contains(saved.algorithmVersion) else {
             return .failure(.oldVersion(saved.algorithmVersion))
         }
+        if let expectedFingerprint, saved.extractorFingerprint != expectedFingerprint { return .failure(.configurationChanged) }
         guard saved.layout != .unavailable,
               (0.75...1.35).contains(saved.pursuitGainFactor ?? 1),
               saved.calibration.error.isFinite, (0..<0.20).contains(saved.calibration.error),
@@ -190,8 +198,8 @@ struct SavedCalibration: Codable {
             && !current.contains($0) }.count
     }
 
-    static func load(_ profile: Profile) -> SavedCalibration? {
-        if case .success(let saved) = loadResult(profile) { return saved }
+    static func load(_ profile: Profile, expectedFingerprint: String? = nil) -> SavedCalibration? {
+        if case .success(let saved) = loadResult(profile, expectedFingerprint: expectedFingerprint) { return saved }
         return nil
     }
 

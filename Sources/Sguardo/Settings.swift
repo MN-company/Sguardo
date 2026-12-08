@@ -71,12 +71,12 @@ struct SettingsView: View {
                      ? "MediaPipe attivo. Usa il runtime locale in runtime/mediapipe."
                      : "Vision attivo: nessun modello da scaricare, nessuna rete.")
                     .font(.caption).foregroundStyle(.secondary)
-                Toggle("Riconosci il viso anche con più persone nell'inquadratura",
+                Toggle("Riconosci il viso anche con più persone (al prossimo avvio)",
                        isOn: $acceptMultipleFaces)
                     .onChange(of: acceptMultipleFaces) { _, _ in model.refreshSettings() }
                 Text("Attivo: Sguardo usa il viso più grande e vicino, utile se un assistente compare nell'inquadratura. Disattivo (predefinito): rifiuta la scena ambigua, per non seguire la persona sbagliata.")
                     .font(.caption).foregroundStyle(.secondary)
-                Toggle("Secondo passaggio sugli occhi (più preciso)", isOn: $eyeRefinement)
+                Toggle("Secondo passaggio sugli occhi (al prossimo avvio)", isOn: $eyeRefinement)
                     .onChange(of: eyeRefinement) { _, _ in model.refreshSettings() }
                 Text("Ritaglia la zona degli occhi e la rianalizza ingrandita: la pupilla occupa più pixel e lo sguardo è più stabile. Costa una seconda analisi Vision per frame (circa 4 ms).")
                     .font(.caption).foregroundStyle(.secondary)

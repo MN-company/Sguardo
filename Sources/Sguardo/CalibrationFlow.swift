@@ -856,7 +856,8 @@ extension Model {
         if let profile = activeCalibrationProfile {
             let saved = CalibrationStore.save(SavedCalibration(calibration: calibration, baseline: baseline,
                                                    layout: layout, precision: precision,
-                                                   residualField: residualField, pursuitGainFactor: pursuitGainFactor, trainingRMSE: trainingRMSE), for: profile)
+                                                   residualField: residualField, pursuitGainFactor: pursuitGainFactor, trainingRMSE: trainingRMSE,
+                                                   extractorFingerprint: camera.profileFingerprint), for: profile)
             persistenceFailed = !saved
             if saved {
                 stats.log("calibration_saved", ["layout": String(describing: layout), "val_rmse": round(calibration.error * 10000) / 10000])
