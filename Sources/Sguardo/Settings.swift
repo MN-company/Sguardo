@@ -59,6 +59,16 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section("Controllo macOS") {
+                Text("Puntatore di sistema su tutte le app. Prima verifica la calibrazione con la finestra ingrandita sul display da usare.")
+                Toggle("Clic sinistro con fissazione",isOn:$model.desktopClicks).disabled(model.desktopActive)
+                Slider(value:$model.desktopDwell,in:0.65...2.5,step:0.05) { Text("Durata clic") }.disabled(model.desktopActive)
+                Text(String(format:"Fissazione: %.2f s · Esc o mouse per arrestare",model.desktopDwell))
+                Button(model.desktopActive ? "Ferma controllo Mac" : "Avvia controllo Mac") {
+                    if model.desktopActive { model.stopDesktop() } else { model.startDesktop() }
+                }
+                Text(model.status).font(.caption)
+            }
             Section("Modello degli occhi") {
                 Picker("Riconoscimento", selection: $preferIris) {
                     Text("Vision (integrato, predefinito)").tag(false)

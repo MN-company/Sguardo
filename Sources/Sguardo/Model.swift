@@ -21,6 +21,11 @@ struct Tile: Identifiable {
 @MainActor final class Model: ObservableObject {
     let demo: Bool
     let shadow: Bool
+    @Published private(set) var desktopActive = false
+    @Published var desktopClicks = true
+    @Published var desktopDwell = 0.9
+    @Published private(set) var desktopProgress = 0.0
+    private let desktop = DesktopControl()
     /// Opt-in, session-local observation of the experimental decoder. Never invokes select.
     @Published var compareDecoders = false {
         didSet { if oldValue != compareDecoders { resetShadowDecoder() } }
@@ -126,6 +131,7 @@ struct Tile: Identifiable {
     /// Starts a calibration, including the initial one. Refused while any flow owns the camera.
     @discardableResult
     func beginActivityCalibration() -> Bool {
+        if desktopActive { stopDesktop(reason: "Calibrazione richiesta.") }
         let started = machine.startCalibration()
         if !started {
             DiagnosticLog.shared.info(.calibration, "activity_refused", [
@@ -160,9 +166,9 @@ struct Tile: Identifiable {
     }
 
     @discardableResult
-    func beginMotionActivity() -> Bool { let ok = machine.startMotionCheck(); if ok { advanceFrameFence() }; return ok }
+    func beginMotionActivity() -> Bool { if desktopActive { return false }; let ok = machine.startMotionCheck(); if ok { advanceFrameFence() }; return ok }
     @discardableResult
-    func beginGuidedActivity() -> Bool { let ok = machine.startGuidedTest(); if ok { advanceFrameFence() }; return ok }
+    func beginGuidedActivity() -> Bool { if desktopActive { return false }; let ok = machine.startGuidedTest(); if ok { advanceFrameFence() }; return ok }
     func endActivity() { advanceFrameFence(); machine.endFlow() }
 
     /// Pauses or resumes a calibration; returns the stage to rebuild on resume.
@@ -180,7 +186,10 @@ struct Tile: Identifiable {
 
     /// Sets the mapping's worth from the machine's side, so `readiness` never drifts from it.
     func setMappingState(_ state: MappingState) {
-        if state != .ready { resetShadowDecoder(); invalidatePairedProfile() }
+        if state != .ready {
+            if desktopActive { stopDesktop(reason: "Calibrazione da verificare.") }
+            resetShadowDecoder(); invalidatePairedProfile()
+        }
         machine.setMapping(state)
         syncMappingFromMachine()
     }
@@ -588,6 +597,7 @@ struct Tile: Identifiable {
             Task { @MainActor in
                 guard let self else { return }
                 let now = ProcessInfo.processInfo.systemUptime
+                if self.desktopActive { self.desktop.check(now: now); return }
                 if now - self.lastSample > 0.3 { self.handleTrackingGap(now: now) }
                 // A paused calibration must not be ended by a timer. The receive path already
                 // returns early on pause "so nothing completes while the user is not looking",
@@ -614,6 +624,7 @@ struct Tile: Identifiable {
             let previous = boardGeometry
             boardGeometry = current
             guard let previous, previous != current else { return }
+            if desktopActive { stopDesktop(reason: "Geometria della finestra cambiata.") }
         }
         guard started, !demo else { return }
         if driftAnchor != nil {
@@ -671,6 +682,7 @@ struct Tile: Identifiable {
         guard active != foreground else { return }
         DiagnosticLog.shared.info(.session, "foreground", ["active": active, "paused": isPaused])
         foreground = active
+        if desktopActive { machine.setForeground(active); return }
         if !active && guidedActive { cancelGuidedTest() }
         resetShadowDecoder()
         // The machine keeps its own copy for `allowsSelection` and `consumesFrames`. It was never
@@ -688,6 +700,7 @@ struct Tile: Identifiable {
     }
 
     func togglePauseShortcut() {
+        if desktopActive { stopDesktop(reason: "Pausa manuale."); return }
         if guidedActive { cancelGuidedTest(); return }
         // During calibration there is no keyboard to pause: the shortcut aborts the
         // calibration instead. Without this an unstable camera traps the user in a loop
@@ -820,6 +833,7 @@ struct Tile: Identifiable {
     /// during a guided test or the motion check it did nothing at all, and those flows draw no
     /// keyboard, so the only exit was a tile that was not on screen. The user was trapped.
     func abortCurrentFlow() {
+        if desktopActive { stopDesktop(reason: "Arresto manuale."); return }
         switch machine.activity {
         case .idle:
             if calibrationFailure != nil { dismissCalibrationFailure() }
@@ -1146,6 +1160,7 @@ struct Tile: Identifiable {
 
     func receive(_ o: Observation?, frameStart: Double? = nil,
                  now: Double = ProcessInfo.processInfo.systemUptime, alternate: Observation? = nil) {
+        if desktopActive { receiveDesktop(o,now:now); return }
         guard foreground, calibrationFailure == nil else { resetShadowDecoder(); return }
         // A paused calibration consumes nothing: no sample, no deadline, no repair, no timer.
         // Checked before anything else on purpose. A break is a break — the camera and the
@@ -1614,6 +1629,58 @@ struct Tile: Identifiable {
                               scores: scores, anchorValid: isReady, released: false,
                               neutral: primaryNeutral && CalibrationQuality.isNeutral(raw),
                               dwell: max(0.58, duration)) != nil { fusedCandidates += 1 }
+    }
+
+
+    func startDesktop() {
+        guard !desktopActive,!demo,!shadow,isReady,!machine.activity.ownsKeyboard,
+              calibrationFailure == nil, !isPaused else {
+            status = "Serve una calibrazione verificata, senza attività in corso."
+            return
+        }
+        guard let board = NSApp.windows.first(where: { $0.identifier?.rawValue == "SguardoBoard" }),
+              board.isVisible,!board.isMiniaturized else {
+            status = "Apri la finestra principale di Sguardo prima di avviare il desktop."
+            return
+        }
+        // Existing profile is accepted only for its currently verified window geometry.
+        // No extrapolation to a different display, no automatic start after relaunch.
+        handleWindowGeometryChange(window:board)
+        guard isReady else { status = "Verifica la calibrazione nella finestra attuale."; return }
+        if let failure = desktop.start(window:board,clicks:desktopClicks,dwell:desktopDwell,
+                                      stop:{ [weak self] reason in self?.stopDesktop(reason:reason) }) {
+            status = failure
+            if !hasAccessibility { checkPermissions() }
+            return
+        }
+        resetTracking(); advanceFrameFence()
+        desktopActive = true; desktopProgress = 0
+        status = "Desktop attivo. Sposta lo sguardo per armare il clic. Esc o mouse per fermare."
+        DiagnosticLog.shared.info(.session,"desktop_started",["enabled":desktopClicks])
+    }
+
+    func stopDesktop(reason:String = "Controllo desktop fermato.") {
+        guard desktopActive else { return }
+        desktop.stop(); desktopActive = false; desktopProgress = 0
+        advanceFrameFence(); resetTracking()
+        status = reason
+        DiagnosticLog.shared.info(.session,"desktop_stopped",[:])
+    }
+
+    private func receiveDesktop(_ o:Observation?,now:Double) {
+        guard isReady,calibrationFailure == nil,!calibrating,!guidedActive,!motionActive else {
+            stopDesktop(reason:"Mappatura non verificata."); return
+        }
+        guard let o,o.quality >= 0.55,(0...0.20).contains(now-o.time),
+              o.features.count == FeatureLayout.count, baseline.count == FeatureLayout.count,
+              o.features.allSatisfy(\.isFinite),
+              FeatureLayout.poseIsMeasured(in:o.features,poseAvailable:o.poseAvailable) == calibration.poseMeasured,
+              FeatureLayout.poseIndices.allSatisfy({ abs(o.features[$0]-baseline[$0]) < 0.14 }),
+              let raw = calibration.predict(o.features) else {
+            desktop.missing(); desktopProgress = 0; return
+        }
+        let p = driftTransform.apply(CalibrationMapping.correct(raw,gain:pursuitGainFactor,field:residualField))
+        desktopProgress = desktop.observe(p,time:o.time,now:now)
     }
 
 }

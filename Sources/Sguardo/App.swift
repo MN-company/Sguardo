@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WindowGroup {
             Board(model:model).frame(minWidth:1000,minHeight:700)
                 .onDisappear {
+                    model.stopDesktop()
                     if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
                     keyMonitor = nil
                 }
@@ -89,6 +90,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Button("Pausa / Riprendi (Ctrl + <)") { model.togglePauseShortcut() }
                     .keyboardShortcut("<", modifiers: [.control])
                     .disabled(model.calibrating)
+                Button(model.desktopActive ? "Ferma controllo Mac" : "Controlla il Mac con gli occhi") {
+                    if model.desktopActive { model.stopDesktop() } else { model.startDesktop() }
+                }.keyboardShortcut("g",modifiers:[.command,.shift]).disabled(model.demo)
                 Button("Controlla permessi") { model.checkPermissions() }.disabled(model.demo)
                 Button("Esporta diagnostica sintetica…") { DiagnosticExport.present() }.disabled(model.demo)
                 Divider()
@@ -118,6 +122,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 Toggle("Mostra misure del tracking", isOn: $model.showDiagnostics).disabled(model.demo)
             } }
+        MenuBarExtra("Sguardo",systemImage:"eye") {
+            if model.desktopActive {
+                Button("Ferma controllo Mac") { model.stopDesktop() }
+            } else {
+                Button("Controlla il Mac") { model.startDesktop() }.disabled(!model.isReady)
+            }
+            Text(model.desktopActive ? "Controllo attivo · Esc per fermare" : model.status)
+            SettingsLink { Text("Impostazioni…") }
+            Button("Esci") { model.stopDesktop(); NSApp.terminate(nil) }
+        }
     }
 }
 struct Board: View {
@@ -139,6 +153,8 @@ struct Board: View {
         HStack(spacing: 10) {
             Text("SGUARDO").font(.headline).tracking(4)
             Spacer()
+            Button("Controlla il Mac") { model.startDesktop() }
+                .buttonStyle(.borderedProminent).disabled(!model.isReady || model.demo)
             // The badges that used to live here — "SNAP 82%", "Tasto 3", "0.72 s" — changed on
             // every frame. They were a constant reason to look at the top right corner, which
             // is the corner the user asked to stop needing, and they told nothing actionable:
@@ -215,6 +231,15 @@ struct Board: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.desktopActive {
+                    VStack(spacing:18) {
+                        Text("Controllo Mac attivo").font(.largeTitle.bold())
+                        Text("Guarda direttamente le finestre del Mac. Fissa per fare clic; sposta lo sguardo prima del clic successivo.")
+                            .multilineTextAlignment(.center)
+                        ProgressView(value:model.desktopProgress).frame(width:240)
+                        Button("Ferma controllo Mac") { model.stopDesktop() }.keyboardShortcut(.cancelAction)
+                        Text("Esc o un clic fisico arrestano il controllo. Puoi usare il Dock o altre app.")
+                    }.padding(36).frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else if model.guidedActive {
                     ScienceTrialOverlay(model: model, size: geo.size)
                 } else if model.machine.activity.drawsStimulus {
@@ -245,6 +270,7 @@ struct Board: View {
             model.handleWindowGeometryChange(window: window)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            if model.desktopActive { model.stopDesktop(reason:"Configurazione display cambiata.") }
             if let board = NSApp.windows.first(where: { $0.identifier?.rawValue == SguardoApp.boardWindowID }) {
                 model.handleWindowGeometryChange(window: board)
             }

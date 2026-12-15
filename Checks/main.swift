@@ -2262,4 +2262,40 @@ do {
               "instructed labels expose systematic wrong-key decisions")
     } else { check(false,"biased trial report exists") }
 }
+
+do {
+    var pointer = DesktopPointer()
+    var t=0.0, hits=0
+    func hold(_ p:Point,frames:Int,clicks:Bool=true) {
+        for _ in 0..<frames {
+            t += 1.0/30
+            if pointer.update(point:p,time:t,clicks:clicks)?.click == true { hits += 1 }
+        }
+    }
+    hold(Point(100,100),frames:90)
+    check(hits == 0,"desktop cannot click where initially armed")
+    hold(Point(300,300),frames:90)
+    check(hits == 1,"desktop produces exactly one click per held fixation")
+    hold(Point(300,300),frames:120)
+    check(hits == 1,"desktop does not repeatedly click a parked gaze")
+    hold(Point(500,500),frames:90)
+    check(hits == 2,"desktop releases on intentional displacement")
+    pointer.missing()
+    hold(Point(500,500),frames:90)
+    check(hits == 2,"desktop tracking loss never resumes an old dwell")
+    hold(Point(700,500),frames:90,clicks:false)
+    check(hits == 2,"pointer-only mode never clicks")
+    pointer.missing(); hold(Point(700,500),frames:90); hold(Point(100,100),frames:90)
+    check(hits == 3,"desktop can recover after fresh movement")
+    t += 1; hold(Point(100,100),frames:90)
+    check(hits == 3,"implicit time gap also resets click arming")
+    let g = DesktopGeometry(boardX:-1400,boardY:24,boardWidth:1400,boardHeight:860,
+                            screenX:-1440,screenY:0,screenWidth:1440,screenHeight:900)
+    check(g?.position(Point(0.5,0.5)) == Point(-700,454),"negative display origin and board offset are preserved")
+    check(g?.position(Point(0,0)) == Point(-1440,0),"desktop menu and screen edges reachable")
+    check(g?.position(Point(1,1)) == Point(-1,899),"desktop clips to selected display")
+    check(g?.position(Point(.nan,0.5)) == nil && g?.position(Point(2,2)) == nil,"desktop rejects invalid extrapolation")
+    check(DesktopGeometry(boardX:0,boardY:0,boardWidth:600,boardHeight:500,
+                           screenX:0,screenY:0,screenWidth:1440,screenHeight:900) == nil,"desktop requires a large calibrated board")
+}
 print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

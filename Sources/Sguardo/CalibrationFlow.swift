@@ -337,7 +337,8 @@ extension Model {
             resetDriftStage()
             return
         } else {
-            endCalibrationActivity(savedMappingAvailable: checkingSavedCalibration)
+            // A failed check invalidates current use, not the already fitted profile.
+            endCalibrationActivity(savedMappingAvailable: true)
         }
         driftAttempts = 0
         if let correction {
@@ -361,7 +362,7 @@ extension Model {
         } else if checkingSavedCalibration {
             presentCalibrationFailure(reason: "La calibrazione salvata non ha superato la verifica rapida")
         } else {
-            status = "Verifica deriva non riuscita. Riprova o esegui una calibrazione completa."
+            status = "Verifica deriva non riuscita. Profilo conservato: ripeti Verifica rapida."
             page = "calibration"
         }
     }

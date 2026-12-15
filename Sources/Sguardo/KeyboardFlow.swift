@@ -191,6 +191,7 @@ extension Model {
     }
 
     func select(_ i: Int) {
+        guard !desktopActive else { return }
         let currentTiles = tiles
         guard currentTiles.indices.contains(i), currentTiles[i].isEnabled else { return }
         if isPaused { if i == 0 { isPaused = false; page = "root" }; return }

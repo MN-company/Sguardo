@@ -83,7 +83,7 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           SG_NO_OPEN: '1'
-          SG_VERSION: '1.1.0'
+          SG_VERSION: '1.2.0'
         run: |
           bash scripts/build-app.sh
           bash scripts/build-research-app.sh
