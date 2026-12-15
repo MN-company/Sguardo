@@ -1,7 +1,8 @@
 import Foundation
 import GazeCore
 
-/// Runs the guided 90-second test through the real pipeline.
+/// Runs the guided test through the real pipeline. The timed phases sum to about 43 s
+/// before the writing stage; the feature was named "90 seconds" and the number was wrong.
 ///
 /// The orchestration lives here, not in the engine, because the phases need the live model:
 /// static targets need the calibrated gaze, pursuit needs raw predictions with timestamps,
@@ -14,6 +15,15 @@ extension Model {
             status = "La prova guidata richiede la webcam."
             return
         }
+        // Without a verified calibration `calibration.predict` returns nil, no sample reaches
+        // the test, and it would conclude "segnale instabile" — blaming the signal for a
+        // missing mapping. Say what is actually missing.
+        guard isReady else {
+            status = "Serve prima una calibrazione verificata. La prova misura il tracking, non lo sostituisce."
+            DiagnosticLog.shared.warning(.session, "guided_test_needs_calibration",
+                                         ["readiness": String(describing: readiness)])
+            return
+        }
         guidedReport = nil
         guidedStaticSamples = []
         guidedPursuitSamples = []
@@ -21,8 +31,7 @@ extension Model {
         guidedPhaseIndex = 0
         guidedPhaseStart = nil
         guidedTarget = GuidedTest.staticTargets[0]
-        guidedActive = true
-        calibrating = true
+        guard beginGuidedActivity() else { return }
         page = "guided"
         calibrationMessage = GuidedTest.Phase.staticAccuracy.instruction
         DiagnosticLog.shared.info(.session, "guided_test_started",
@@ -51,6 +60,19 @@ extension Model {
                 guidedFalseActivations += 1
                 DiagnosticLog.shared.warning(.decision, "guided_false_activation",
                                              ["count": guidedFalseActivations])
+            }
+            // The phase must END. It had no completion path at all: it counted false touches
+            // and returned, so the guided test never reached writing, `report` was never built,
+            // and the only exit was a tile that this flow does not draw. A duration is what
+            // finishing means for a phase that measures a rate rather than a target.
+            if let start = guidedReadingStart {
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                let total = GuidedTest.Phase.reading.nominalDuration
+                calibrationProgress = min(1, elapsed / total)
+                if elapsed >= total {
+                    calibrationProgress = 0
+                    advanceGuidedPhase()
+                }
             }
         case .writing:
             // Writing is measured by the composition, not here.
@@ -133,8 +155,7 @@ extension Model {
     /// Ends the test and produces the numeric report.
     func finishGuidedTest() {
         guard guidedActive else { return }
-        guidedActive = false
-        calibrating = false
+        endActivity()
         page = "guided"
         let readingSeconds = guidedReadingStart.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
         let writingSeconds = guidedWritingStart.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
@@ -163,8 +184,7 @@ extension Model {
     }
 
     func cancelGuidedTest() {
-        guidedActive = false
-        calibrating = false
+        endActivity()
         page = "root"
         status = "Prova guidata annullata."
     }

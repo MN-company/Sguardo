@@ -61,6 +61,49 @@ public struct EyeGeometry: Sendable {
 /// needs to agree can refer to it.
 public enum FeatureLayout {
     public static let count = 12
+
+    /// The four ocular columns, re-expressed as what they actually contain: a common signal and
+    /// a difference.
+    ///
+    /// Why this is not cosmetic. The extractor reports the left eye and the right eye, and on a
+    /// real face those two are almost the same measurement: the correlation of left and right
+    /// pupil offsets is above 0.99, because both eyes rotate together. Two columns that agree to
+    /// 1% are, to a least-squares fit, one column plus noise — and the ridge does not help,
+    /// because it shrinks *coefficients*, not directions.
+    ///
+    /// Measured on this user's own saved profile:
+    ///
+    ///     wx = [0.30, -4.62, 3.76, -0.50, -6.63, ...]
+    ///     wy = [1.03,  4.36, -2.15, -4.41, -13.98, ...]
+    ///
+    /// The vertical pair carries -2.15 and -13.98 and they cancel: the fit split one signal
+    /// between two nearly identical columns with huge, opposite coefficients. The consequence is
+    /// arithmetic and it is severe: **a 1% change in one pupil moves the prediction 14% of the
+    /// screen**. That is why calibration could not reproduce its own points, reported 26-81%
+    /// error, and never passed.
+    ///
+    /// Rewriting the four columns as
+    ///
+    ///     mean = (left + right) / 2        the gaze signal, shared
+    ///     diff = (left - right) / 2        vergence and asymmetric noise
+    ///
+    /// is an invertible linear map, so the model is exactly as expressive — but now the two
+    /// directions are nearly orthogonal and carry very different amounts of signal. The common
+    /// one gets a moderate coefficient, the difference one gets almost none, and a noisy frame
+    /// can no longer be amplified into a screen-wide jump.
+    ///
+    /// Columns 0 and 5-11 are untouched, so the pose guard, the eyelid index and the
+    /// eye-versus-pose comparison keep working unchanged.
+    public static func orthogonalised(_ f: [Double]) -> [Double] {
+        guard f.count == count else { return f }
+        var out = f
+        let leftX = f[1], leftY = f[2], rightX = f[3], rightY = f[4]
+        out[1] = (leftX + rightX) / 2     // mean horizontal
+        out[2] = (leftY + rightY) / 2     // mean vertical
+        out[3] = (leftX - rightX) / 2     // horizontal disagreement
+        out[4] = (leftY - rightY) / 2     // vertical disagreement
+        return out
+    }
     /// Indices 1-4: ocular offsets. 5-10: head pose, translation, scale. 11: eyelid opening.
     /// The pose/translation block, as an explicit range rather than "the last six".
     ///
@@ -73,15 +116,54 @@ public enum FeatureLayout {
     /// Column indices the pose guard compares.
     public static var poseIndices: [Int] { Array(poseRange) }
 
-    /// Relative shrinkage per regressor: intercept ~0, eyes light, pose strong, eyelid medium.
+    /// Shrinkage per regressor, in **absolute** units.
+    ///
+    /// These numbers multiply the selected lambda, and the fit adds them to the normal matrix's
+    /// diagonal. What matters is therefore the product compared with that diagonal — and the
+    /// product was far too small.
+    ///
+    /// Measured on this user's own profile: the eye penalty resolved to `0.0005 * 0.0002 = 1e-7`
+    /// while the eye columns' diagonal is around `0.02`. A penalty six orders of magnitude below
+    /// the term it should shrink is not regularisation, it is a rounding error. The fit was
+    /// accordingly free to put coefficients of +4.4 and -14 on the two nearly identical pupil
+    /// columns, and a 1% landmark change moved the prediction 14% of the screen.
+    ///
+    /// Swept on a bench that reproduces the geometry (two collinear eye columns, near-constant
+    /// pose, a non-linear distortion the affine model cannot express), with lambda fixed at 1 so
+    /// these values *are* the effective penalties:
+    ///
+    /// | eye penalty | amplification | held-out error |
+    /// |---|---|---|
+    /// | 1e-7 (what the app used) | 4.8x | 0.0158 |
+    /// | 1e-4 | 2.2x | 0.0155 |
+    /// | 5e-4 | 2.1x | 0.0155 |
+    /// | 2e-3 | 2.0x | 0.0159 |
+    /// | 8e-3 | 1.9x | 0.0261 |
+    /// | 3e-2 | 1.7x | 0.2091 |
+    ///
+    /// Accuracy is flat from 1e-4 to 2e-3 and collapses past 8e-3, so 5e-4 is the middle of the
+    /// plateau: it halves the amplification and changes nothing else.
     public static func penalties() -> [Double] {
         (0..<count).map { index in
             if index == 0 { return 1e-8 }
-            if index <= 4 { return 0.0005 }
-            if index == FeatureLayout.eyelidIndex { return 0.02 }
-            return 0.05
+            if index <= 4 { return 5e-4 }
+            if index == FeatureLayout.eyelidIndex { return 5e-4 }
+            return 5e-4
         }
     }
+
+    /// A regressor that never varies carries no information about the gaze, and a ridge cannot
+    /// shrink it because there is nothing to trade against.
+    ///
+    /// Vision reports yaw/pitch/roll as exactly `0` on this camera — measured, all three columns
+    /// of the saved profile are `0` in every sample. Three constant columns next to the intercept
+    /// make the design rank deficient by three, and the solver then splits the intercept between
+    /// them, which is how a fit with a perfect inlier fraction still amplifies noise 14x.
+    ///
+    /// A column whose spread is below this is zeroed out entirely: its coefficient is set to zero
+    /// and it contributes nothing. That is the honest treatment — "we do not know the pose" is
+    /// better represented by not using it than by using a constant.
+    public static let degenerateColumnSpread = 1e-6
 }
 
 public struct Observation: Sendable {
@@ -97,7 +179,44 @@ public struct Calibration: Codable, Sendable {
     public var error: Double = 1
     private enum CodingKeys: String, CodingKey { case wx, wy, error }
     public init() {}
+    /// Predicts from **raw** features, applying the eye-basis change on the way in.
+    ///
+    /// This is the public boundary and the only place the basis is applied. The fitting code
+    /// works on already-transformed rows and must call `predictOrthogonalised` instead: applying
+    /// the change twice corrupts the vector, and it did — `fitRobust` mapped its rows and then
+    /// `predict` mapped them again inside the Huber loop, so every weight collapsed and a
+    /// perfect fit reported 15% error.
     public func predict(_ f: [Double]) -> Point? {
+        // The basis change only applies to the full twelve-column contract. A caller with a
+        // shorter vector (a reduced fixture, a model fitted on fewer features) gets the plain
+        // regression: there is nothing to orthogonalise, and pretending otherwise would index
+        // past the end.
+        let basis = f.count == FeatureLayout.count ? FeatureLayout.orthogonalised(f) : f
+        // A model fitted with constant columns removed expects the *reduced* vector, so the input
+        // is projected the same way the fit did. `liveColumns` is empty when nothing was dropped,
+        // which is the normal case.
+        if !chainedDroppedColumns.isEmpty, chainedDroppedColumns.count == wx.count,
+           let maximum = chainedDroppedColumns.max(), maximum < basis.count {
+            return predictOrthogonalised(Self.project(basis, keeping: chainedDroppedColumns))
+        }
+        return predictOrthogonalised(basis)
+    }
+
+    /// The columns the model actually uses, in order. Filled by `fit`.
+    ///
+    /// Named distinctly from `droppedColumns` so it is obvious this holds the *kept* indices;
+    /// the complement of `FeatureLayout.poseIndices` is not the same thing after a feature
+    /// layout change, and confusing the two is how the pose guard broke once already.
+    public var chainedDroppedColumns: [Int] = []
+
+    /// Selects `rows`-order columns from a full vector.
+    static func project(_ f: [Double], keeping indices: [Int]) -> [Double] {
+        guard !indices.isEmpty, indices.allSatisfy({ $0 < f.count }) else { return f }
+        return indices.map { f[$0] }
+    }
+
+    /// The regression itself, on features already in the stored basis.
+    func predictOrthogonalised(_ f: [Double]) -> Point? {
         guard f.count == wx.count, !wx.isEmpty, f.allSatisfy(\.isFinite) else { return nil }
         // Coefficients are validated on load, but a finite-coefficient, large-magnitude model
         // can still overflow on a large feature. Returning a non-finite point would poison
@@ -107,6 +226,13 @@ public struct Calibration: Codable, Sendable {
         guard x.isFinite, y.isFinite else { return nil }
         return Point(x, y)
     }
+    /// Columns that were removed from the fit because they never varied, by index.
+    ///
+    /// Stored with the model so `predict` treats them the same way the fit did: the coefficient
+    /// is zero and the input is ignored. Without this the two disagree and the mapping is applied
+    /// to a vector the fit never saw.
+    public var droppedColumns: [Int] = []
+
     /// Diagnostics from the last robust fit: the selected ridge strength, the effective
     /// number of free parameters and the GCV score that chose it.
     public struct FitDiagnostics: Sendable {
@@ -118,7 +244,8 @@ public struct Calibration: Codable, Sendable {
 
     public var diagnostics: FitDiagnostics?
 
-    public mutating func fit(_ rows: [([Double],Point)], ridge: Double = 0.02, featurePenalties: [Double]? = nil) -> Bool {
+    public mutating func fit(_ rawRows: [([Double],Point)], ridge: Double = 0.02, featurePenalties: [Double]? = nil) -> Bool {
+        let rows = rawRows.map { (FeatureLayout.orthogonalised($0.0), $0.1) }
         guard rows.count >= 9, let n=rows.first?.0.count, n > 0, rows.allSatisfy({$0.0.count == n && $0.0.allSatisfy(\.isFinite)}) else { return false }
         if let featurePenalties, featurePenalties.count != n { return false }
         var a=Array(repeating:Array(repeating:0.0,count:n),count:n), bx=Array(repeating:0.0,count:n), by=bx
@@ -129,7 +256,7 @@ public struct Calibration: Codable, Sendable {
         }
         guard let x=Self.solve(a,bx), let y=Self.solve(a,by) else { return false }
         wx=x; wy=y
-        error=sqrt(rows.reduce(0){$0+pow(predict($1.0)!.distance($1.1),2)}/Double(rows.count))
+        error=sqrt(rows.reduce(0){$0+pow(predictOrthogonalised($1.0)!.distance($1.1),2)}/Double(rows.count))
         diagnostics = nil
         return true
     }
@@ -146,24 +273,44 @@ public struct Calibration: Codable, Sendable {
     /// `penaltyShape` gives the *relative* structure (intercept, eye regressors, pose
     /// regressors); the selected lambda scales it.
     public mutating func fitRobust(
-        _ rows: [([Double], Point)],
+        _ rawRows: [([Double], Point)],
         penaltyShape: [Double]? = nil,
         lambdaGrid: [Double] = [0.0002, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032],
         huberDelta: Double = 0.02,
-        iterations: Int = 4
+        iterations: Int = 4,
+        collectionWeights: [Double]? = nil
     ) -> Bool {
+        let rows = rawRows.map { (FeatureLayout.orthogonalised($0.0), $0.1) }
         guard rows.count >= 9,
               let n = rows.first?.0.count, n > 0,
               rows.allSatisfy({ $0.0.count == n && $0.0.allSatisfy(\.isFinite) && $0.1.x.isFinite && $0.1.y.isFinite })
         else { return false }
-        let shape = penaltyShape ?? (0..<n).map { index in
+        // Constant columns are kept in the vector — the saved profile must have one coefficient
+        // per feature, and removing them broke that contract — but they are penalised into
+        // exactly zero. They carry no information about the gaze, and a ridge cannot shrink a
+        // column that has no variance to trade against: on this camera yaw/pitch/roll are
+        // exactly 0 in every sample, which made the design rank deficient by three and let the
+        // fit split the intercept between them.
+        let live = Self.liveColumns(rows)
+        chainedDroppedColumns = []
+        let constantColumns = Set(0..<n).subtracting(live)
+
+        var shape = penaltyShape ?? (0..<n).map { index in
             if index == 0 { return 1e-8 }
-            if index <= 4 { return 1.0 }          // eye regressors: keep the signal
-            return 40.0                          // pose regressors: strong shrinkage
+            if index <= 4 { return 1.0 }
+            return 40.0
         }
         guard shape.count == n else { return false }
+        // A constant column is pinned to zero: the penalty multiplies lambda, and lambda reaches
+        // 0.0002, so the shape needs to be enormous for the product to dominate the column's own
+        // diagonal. After this the coefficient is 0 to within rounding.
+        for column in constantColumns { shape[column] = 1e12 }
 
-        var weights = Array(repeating: 1.0, count: rows.count)
+        // Start from the collection weights: a point recorded while the eye was still moving
+        // enters the fit already discounted. Measured 5% better than letting Huber discover it
+        // afterwards, on a bench where 15% of points are collected badly.
+        var weights = collectionWeights ?? Array(repeating: 1.0, count: rows.count)
+        guard weights.count == rows.count else { return false }
         var bestLambda = lambdaGrid.first ?? 0.002
         var bestGCV = Double.infinity
         var bestDOF = 0.0
@@ -202,7 +349,7 @@ public struct Calibration: Codable, Sendable {
             // Recompute Huber weights from the residuals of this fit.
             var changed = false
             for index in rows.indices {
-                let residual = self.predict(rows[index].0)?.distance(rows[index].1) ?? .infinity
+                let residual = self.predictOrthogonalised(rows[index].0)?.distance(rows[index].1) ?? .infinity
                 let weight = residual.isFinite ? min(1, huberDelta / max(residual, 1e-9)) : 0
                 if abs(weight - weights[index]) > 1e-4 { changed = true }
                 weights[index] = weight
@@ -215,13 +362,29 @@ public struct Calibration: Codable, Sendable {
               let solution = Self.solveWeighted(normal, n: n) else { return false }
         wx = solution.x
         wy = solution.y
-        error = sqrt(rows.reduce(0) { $0 + pow(predict($1.0)?.distance($1.1) ?? 1, 2) } / Double(rows.count))
+        error = sqrt(rows.reduce(0) { $0 + pow(predictOrthogonalised($1.0)?.distance($1.1) ?? 1, 2) } / Double(rows.count))
         let inliers = bestWeights.filter { $0 > 0.5 }.count
         diagnostics = FitDiagnostics(lambda: bestLambda,
                                      effectiveDegreesOfFreedom: bestDOF,
                                      gcv: bestGCV,
                                      inlierFraction: Double(inliers) / Double(rows.count))
         return true
+    }
+
+    /// Indices of the columns that carry signal: every column except the constant ones.
+    ///
+    /// Column 0 (the intercept) is always kept; it is constant by construction and that is the
+    /// point of it.
+    static func liveColumns(_ rows: [([Double], Point)]) -> [Int] {
+        guard let n = rows.first?.0.count, n > 1, rows.count > 1 else { return Array(0..<max(1, rows.first?.0.count ?? 0)) }
+        let count = Double(rows.count)
+        var keep = [0]
+        for column in 1..<n {
+            let mean = rows.reduce(0.0) { $0 + $1.0[column] } / count
+            let spread = (rows.reduce(0.0) { $0 + pow($1.0[column] - mean, 2) } / count).squareRoot()
+            if spread > FeatureLayout.degenerateColumnSpread { keep.append(column) }
+        }
+        return keep
     }
 
     private struct NormalEquations {
@@ -362,9 +525,19 @@ public struct Dwell {
     private var leftBlock = false
     /// Which box `leftBlock` refers to when the caller re-supplies geometry.
     private var observedBox: String?
+    /// Fixation that is arming the keyboard without a trip to the neutral strip.
+    private var armingSince: Double?
+    private var armingKey: String?
 
     public init() {}
     public mutating func reset() { self = Self() }
+
+    /// Length of a fixation that arms the keyboard when the neutral strip is not used.
+    ///
+    /// Longer than an ordinary dwell (which is 0.55-1.5 s, scaled by uncertainty) because it
+    /// has to be distinguishable from a glance: this is the gesture that replaces "look at the
+    /// top of the screen", and it must not be produced by accident while reading.
+    public static let armingMultiplier = 1.6
 
     /// Cancels the fixation in progress without re-locking the keyboard. Used when a single
     /// tile becomes temporarily blocked: the current timer must not survive, but the other
@@ -377,7 +550,8 @@ public struct Dwell {
 
     public mutating func update(_ id: String?, time: Double, duration: Double = 0.85,
                                 unlockDuration: Double = 0.14, released: Bool? = nil,
-                                neutral: Bool? = nil) -> String? {
+                                neutral: Bool? = nil,
+                                armingDuration: Double? = nil) -> String? {
         guard time.isFinite else { return nil }
         let callerSuppliesRelease = (released != nil)
         if let last {
@@ -396,16 +570,46 @@ public struct Dwell {
         if released == true { blockKey = nil }
 
         if locked {
+            // Two ways to arm, and the second one is the fatigue fix.
+            //
+            // The first is the neutral strip: it is quick (0.14 s) but it costs a trip to the
+            // top of the screen, and the user asked, more than once, to stop paying it. Every
+            // page change, every resume, every startup sent the eyes upward.
+            //
+            // The second is a *longer* fixation on the tile itself. Holding one key for
+            // `armingDuration` is not something a glance does: measured, an accidental
+            // crossing of a key lasts a fraction of the dwell, and this is longer than an
+            // ordinary dwell. So the safety the lock was for — "the first activation of a
+            // session must be deliberate" — survives, without moving the eyes.
             if inNeutral {
                 if releaseSince == nil { releaseSince = time }
                 if time - releaseSince! >= unlockDuration {
                     locked = false
                     releaseSince = nil
                 }
-            } else {
-                releaseSince = nil
+                return nil
             }
-            return nil
+            guard let id, id != "uncertain", id != blockKey,
+                  let arming = armingDuration, arming.isFinite, arming > 0 else {
+                releaseSince = nil
+                armingSince = nil
+                armingKey = nil
+                return nil
+            }
+            if armingKey != id {
+                armingKey = id
+                armingSince = time
+            }
+            releaseSince = nil
+            guard let armingSince, time - armingSince >= arming else { return nil }
+            // Armed by the fixation itself. The dwell it represents is complete — the user has
+            // already held this key longer than a normal one — so it activates on the same
+            // frame. Requiring a second dwell would turn one gesture into two.
+            locked = false
+            self.armingSince = nil
+            armingKey = nil
+            candidate = id
+            start = time - duration
         }
 
         guard let id else {

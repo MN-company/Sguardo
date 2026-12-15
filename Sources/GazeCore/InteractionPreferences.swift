@@ -11,6 +11,13 @@ public struct InteractionPreferences {
     public var preferLargeTargets = false
     /// Shorter holds and quieter feedback for long sessions.
     public var comfort = true
+    /// Run the moving phase inside calibration.
+    ///
+    /// On by default. It costs four seconds and it is the only measurement that sees lag and
+    /// gain, which the static grid cannot: a still fixation reports the same screen position
+    /// whether the pipeline is on time or 80 ms late. Leaving it off means calibrating against
+    /// one error and using the app with another.
+    public var pursuitPhaseEnabled = true
 
     public init() {}
 

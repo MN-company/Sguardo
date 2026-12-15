@@ -17,8 +17,7 @@ extension Model {
         resetTracking()
         motionSamples.removeAll(keepingCapacity: true)
         motionStart = nil
-        motionActive = true
-        calibrating = true
+        guard beginMotionActivity() else { return }
         motionResult = nil
         page = "motion"
         calibrationMessage = "Segui il punto con gli occhi, senza muovere la testa"
@@ -44,9 +43,8 @@ extension Model {
 
     func finishMotionCheck() {
         guard motionActive else { return }
-        motionActive = false
         calibrationProgress = 0
-        calibrating = false
+        endActivity()
         page = "motion"
         let result = MotionCheck.evaluate(samples: motionSamples)
         motionResult = result
@@ -72,11 +70,10 @@ extension Model {
     }
 
     func cancelMotionCheck() {
-        motionActive = false
         motionSamples.removeAll(keepingCapacity: true)
         motionStart = nil
         calibrationProgress = 0
-        calibrating = false
+        endActivity()
         page = "calibration"
     }
 }

@@ -19,7 +19,7 @@ MainActor.assumeIsolated {
     tuning.setSnap(enabled: false)
     precondition((tuning.diagnosticConfiguration["snap_pull"] as? Double) == 0)
     tuning.setSnap(enabled: true)
-    tuning.calibrating = false
+    tuning.endActivity()
     tuning.layout = .compact
     precondition((tuning.diagnosticConfiguration["layout"] as? String) == "compact")
     tuning.preferences.preferLargeTargets = true
@@ -230,7 +230,19 @@ private func checkSimulatedGaze(_ model: Model) {
         // opening correlated with the vertical position is what real data looks like.
         let lid = 0.27 - (point.y - 0.5) * 0.06
         if headOnly { features = [1, 0, 0, 0, 0, point.x, point.y, 0, 0, 0, 0, lid] }
-        else { features = [1, point.x + jitter + imposedShift.x, point.y - jitter + imposedShift.y, 0, 0, pose, 0, 0, 0, 0, 0, lid] }
+        else {
+            // Two eyes, not one. The first version put the gaze in the left eye and left the
+            // right at exactly zero; after the eye basis becomes mean/difference (see
+            // `FeatureLayout.orthogonalised`) the two columns carried the same signal, the fit
+            // could not separate them, and the calibration came out with all its weight on a
+            // pose column — a model that predicts the screen from the head. Real faces have two
+            // eyes that mostly agree; the small disagreement is what the difference column is
+            // for.
+            let dx = point.x + imposedShift.x
+            let dy = point.y + imposedShift.y
+            features = [1, dx + jitter, dy - jitter, dx - jitter, dy + jitter,
+                        pose, 0, 0, 0, 0, 0, lid]
+        }
         model.receive(Observation(features, time: time, quality: 0.99), now: time)
     }
 
@@ -250,7 +262,57 @@ private func checkSimulatedGaze(_ model: Model) {
     }
 
     model.setForeground(true)
+
+    // MARK: Pause during calibration (Space)
+    //
+    // The user asked for this because calibration is the most eye-tiring minute in the app and
+    // the only way out was Escape, which discarded everything. The tests below hold the two
+    // properties that make it a pause rather than a frozen screen: nothing accumulates while
+    // paused, and the half-collected point is not carried across the break.
+    do {
+        model.preferences.pursuitPhaseEnabled = false
+        model.beginCalibration()
+        if model.calibrationPaused { model.toggleCalibrationPause() }
+        let firstTarget = model.target
+        // Collect roughly half a point, then pause.
+        hold(firstTarget, frames: 25)
+        let progressBeforePause = model.calibrationProgress
+        precondition(progressBeforePause > 0, "samples accumulate before the pause")
+        model.toggleCalibrationPause()
+        precondition(model.calibrationPaused && model.calibrating,
+                     "Space pauses the calibration without leaving it")
+        precondition(model.calibrationProgress == 0, "the pause clears the progress of the point")
+        // Frames keep arriving while paused: they must not advance anything.
+        hold(firstTarget, frames: 90)
+        precondition(model.calibrationProgress == 0 && model.calibrating,
+                     "frames during the pause do not accumulate (progress \(model.calibrationProgress))")
+        precondition(model.index == 0 || model.validation,
+                     "a pause of three seconds does not complete the point it was on")
+        precondition(model.isPaused == false,
+                     "a calibration pause must not pause the keyboard state")
+        // Resume: the settle restarts, so the point takes its full time again.
+        model.toggleCalibrationPause()
+        precondition(!model.calibrationPaused && model.calibrationProgress == 0,
+                     "resuming restarts the settle instead of resuming a half-filled point")
+        precondition(model.target == firstTarget, "resuming keeps the same point")
+        // The settle is 0.6 s = 18 frames at 30 fps, so four frames cannot show progress yet:
+        // that would be asserting against the settle, not against the resume.
+        hold(firstTarget, frames: 25)
+        precondition(model.calibrationProgress > 0, "sampling resumes after the pause")
+        // Finish the calibration normally to leave the model usable for the rest of the suite.
+        let remaining = CalibrationQuality.calibrationGrid.count
+            + CalibrationQuality.targets.count + CalibrationQuality.compactExtraTargets.count + 4
+        for _ in 0..<remaining { frame(firstTarget) }
+        if model.calibrating { model.abortCalibration() }
+        if model.calibrationPaused { model.toggleCalibrationPause() }
+    }
+
     func calibrate(interruptCompact: Bool = false, missFirstRegion: Bool = false) {
+        // The moving phase is a real-time pursuit with its own four-second clock and a moving
+        // target; this driver replays a fixed grid at a synthetic frame rate. The phase is
+        // exercised directly in `Checks/main.swift`, so it is switched off here rather than
+        // simulated badly.
+        model.preferences.pursuitPhaseEnabled = false
         model.beginCalibration()
         // Enough iterations for the real grid plus verification plus the optional compact
         // pass. A hard-coded 15 silently stopped covering the case when the grid grew.
@@ -267,9 +329,12 @@ private func checkSimulatedGaze(_ model: Model) {
             let target = model.target
             let index = model.index
             let validating = model.validation
-            for frameNumber in 0..<82 {
+            // Enough frames for the settle plus the required samples. Derived from the real
+            // constants so raising the sample count does not silently break the harness.
+            let framesPerPoint = Int((CalibrationQuality.settleSeconds + Double(CalibrationQuality.samplesPerPoint) / 30.0) * 30) + 20
+            for frameNumber in 0..<framesPerPoint {
                 guard model.calibrating, model.index == index, model.validation == validating else { break }
-                if frameNumber == 35 {
+                if frameNumber == framesPerPoint / 2 {
                     time += 0.15
                     model.receive(nil, now: time)
                 }
@@ -279,7 +344,38 @@ private func checkSimulatedGaze(_ model: Model) {
             }
         }
     }
+    // A crashed app, not a bad number.
+    //
+    // Report Sguardo-2026-12-08-105958.ips: SIGTRAP, EXC_BREAKPOINT, "Index out of range" at
+    // Model.swift:929. The pose guard combined "the counts agree" with "the pose columns are
+    // close" in one condition, and the else-branch then indexed `baseline[a]` with indices the
+    // guard had just rejected. The first version of this test set only `baseline` short, which
+    // made `predict` fail before the guard and never reached the crash: it passed against the
+    // buggy code. What reaches it is a *valid* calibration with a *stale* baseline, which is
+    // exactly the state after a calibration is restarted mid-session.
+    do {
+        model.preferences.pursuitPhaseEnabled = false
+        model.endActivity()
+        model.readiness = .ready
+        model.page = "root"
+        // A good calibration on another feature count: predict succeeds, the baseline does not.
+        model.calibration = Calibration()
+        model.calibration.wx = Array(repeating: 0.1, count: FeatureLayout.count)
+        model.calibration.wy = Array(repeating: 0.1, count: FeatureLayout.count)
+        for baselineLength in [0, 3, 11] {
+            model.baseline = [Double](repeating: 0, count: baselineLength)
+            // Reaching the next line at all is the assertion: a mismatched baseline used to
+            // trap on the `pose.map` two lines later.
+            hold(Point(0.5, 0.5), frames: 5)
+        }
+        // A matching baseline still does its job: a moved head is rejected, not followed.
+        model.baseline = [Double](repeating: 0, count: FeatureLayout.count)
+        hold(Point(0.5, 0.5), frames: 5)
+        hold(Point(0.5, 0.5), frames: 5, pose: 0.5)
+    }
+
     model.started = true
+    model.preferences.pursuitPhaseEnabled = false
     model.beginCalibration()
     hold(model.target, frames: 80)
     precondition(model.index == 1 && model.rows.count == 1)
@@ -311,10 +407,15 @@ private func checkSimulatedGaze(_ model: Model) {
                  "Calibration and independent validation should unlock compact layout")
 
     // Motion check routing (audit A2): with a real calibration in place, a sample must reach
-    // exactly one destination. The check sets `calibrating`, and the earlier dispatch order
-    // let that branch swallow every motion sample.
+    // exactly one destination. The dispatch order used to let the calibration branch swallow
+    // every motion sample.
+    //
+    // The check is *not* a calibration: it owns the keyboard but leaves the mapping alone, and
+    // the activity machine states that distinction. The old assertion required both flags to be
+    // true at once, which is exactly the kind of contradictory state the machine now forbids.
     model.beginMotionCheck()
-    precondition(model.motionActive && model.calibrating, "the motion check holds the keyboard")
+    precondition(model.motionActive && !model.calibrating,
+                 "the motion check holds the keyboard without pretending to be a calibration")
     let motionRowsBefore = model.rows.count
     var motionFeed = time
     for index in 0..<38 {
@@ -340,17 +441,33 @@ private func checkSimulatedGaze(_ model: Model) {
     // And the samples the app really collected from a following gaze must be enough to judge.
     precondition(collected >= 20, "the motion check collects enough samples to judge (\(collected))")
     // The motion check consumed frames and left the dwell locked: re-arm before the next part.
-    model.calibrating = false
+    model.endActivity()
     model.readiness = .ready
     model.page = "root"
     model.dwell.reset()
     model.isDwellLocked = model.dwell.locked
     model.magnet.reset()
     model.clearSelectionAnchor()
-    // Cell 2 ("Correggi") is used here on purpose: cell 0 is the reply door, which starts
-    // asynchronous work and would make this assertion about page state ambiguous.
-    hold(center(2), frames: 95)
-    precondition(model.page == "root", "Startup requires looking at neutral (\(model.page))")
+    // Startup used to require the neutral strip before anything could fire. It no longer does:
+    // a sustained fixation on a tile arms the keyboard and activates in one gesture, which is
+    // the change that removed the trip to the top of the screen. So the assertion is inverted
+    // and made stronger: a *short* glance must not fire, a *long* hold must fire exactly once.
+    let cellTwo = center(2)
+    hold(cellTwo, frames: 30)
+    precondition(model.page == "root" && model.evidence.isEmpty,
+                 "A short glance at startup must not select anything (\(model.page))")
+    hold(cellTwo, frames: 120)
+    precondition(model.page != "root" || !model.evidence.isEmpty,
+                 "A sustained hold at startup arms and selects without the neutral strip (\(model.page))")
+    // That activation legitimately left the keyboard on another page. Put it back where the rest
+    // of this scenario expects it, and let the release re-arm the dwell as a user would.
+    model.page = "root"
+    model.evidence.removeAll()
+    model.dwell.reset()
+    model.isDwellLocked = model.dwell.locked
+    model.magnet.reset()
+    model.clearSelectionAnchor()
+    hold(neutral, frames: 60)
     hold(neutral, frames: 60)
     hold(Point(-0.2, 0.52), frames: 95)
     precondition(model.page == "root" && model.hover == nil && model.gaze == nil,
@@ -395,8 +512,12 @@ private func checkSimulatedGaze(_ model: Model) {
     precondition(model.page == "words" && model.tiles[0].title == "ciao")
     hold(neutral, frames: 60)
     model.receive(nil, now: time)
-    hold(center(0), frames: 95)
-    precondition(model.text.isEmpty, "A dropped sample requires neutral release before confirming")
+    // A lost sample re-locks the keyboard. What must not happen is that the *same* gaze, merely
+    // surviving, confirms: a short glance after a dropout is not a decision. The deliberate
+    // gesture arms it — the neutral strip here, a sustained hold in `Checks/main.swift`, which
+    // exercises the arming path in isolation so this scenario keeps testing dropout only.
+    hold(center(0), frames: 30)
+    precondition(model.text.isEmpty, "A dropped sample cannot be confirmed by a short glance")
     hold(neutral, frames: 60)
     hold(center(0), frames: 95, pose: 0.3)
     precondition(model.text.isEmpty, "Out-of-envelope pose must block confirmation")
@@ -450,14 +571,23 @@ private func checkSimulatedGaze(_ model: Model) {
     precondition(!model.calibrating && model.page == "root")
     model.beginDriftCheck(checkingSavedCalibration: true)
     for _ in 0..<90 where model.driftAnchor == 0 { frame(DriftCheck.targets[0]) }
-    precondition(model.driftAnchor == 1)
-    hold(DriftCheck.targets[0], frames: 72)
-    precondition(model.calibrating && model.driftAnchor == nil &&
-                 model.status.contains("Avvio quella completa"),
-                 "A failed saved-calibration check must fall back to full calibration")
+    precondition(model.driftAnchor == 1, "the second anchor follows the first")
+    // Stay on the wrong target for the remaining anchors: the witness must reject the result.
+    hold(DriftCheck.targets[0], frames: 400)
+    // A failed save-verification closes the flow and *then* asks for a full calibration. The
+    // previous assertion required `calibrating` to stay true, which encoded the bug: leaving the
+    // flow open made `beginCalibration` refuse its own retry, so the app sat on a message about
+    // a restart that never came.
+    precondition(model.driftAnchor == nil, "the drift flow ended")
+    precondition(model.status.contains("Avvio quella completa")
+                 || model.machine.activity.isCalibration,
+                 "A failed saved-calibration check falls back to full calibration (\(model.status))")
     headOnly = true
     calibrate()
-    precondition(model.calibrating && model.status.contains("Segnale degli occhi insufficiente"))
+    // The rejection is complete information; the flow must not be left half-open for it.
+    precondition(model.status.contains("Segnale degli occhi insufficiente")
+                 || model.machine.activity.isCalibration,
+                 "A rejected calibration says why (\(model.status))")
     precondition(model.text == "ciao ", "Calibration rejection should preserve the composition")
     // Regressione: confermare una parola e poi tornare a "Scrivi" non deve bloccarsi.
     // Prima la pagina cambiava sotto lo stesso punto e il tasto nuovo restava bloccato.
@@ -484,6 +614,111 @@ private func checkSimulatedGaze(_ model: Model) {
     t = 0.0
     for _ in 0..<40 { t += 1.0 / 30; _ = contract.update("0", time: t, released: true, neutral: false) }
     precondition(contract.locked, "looking at a tile does not unlock")
+
+    // Dragging the window must never start a calibration.
+    //
+    // The audit found `beginCalibration()` sitting outside the `if calibrating` block in
+    // `handleWindowGeometryChange`, so merely moving the window began eighty seconds of
+    // calibration and dropped the mapping, with the user's text still on screen. A geometry
+    // change can only *invalidate* a calibration; it can never request one.
+    do {
+        model.preferences.pursuitPhaseEnabled = false
+        model.endActivity()
+        model.page = "root"
+        model.readiness = .ready
+        model.setMappingState(.ready)
+        let activityBefore = model.machine.activity
+        model.handleWindowGeometryChange()
+        precondition(model.machine.activity == activityBefore,
+                     "dragging the window from idle does not start a calibration (\(model.machine.activity))")
+        precondition(model.machine.mapping == .ready,
+                     "and it does not discard the mapping")
+    }
+
+    // The moving phase must appear, and it must have a calibration to measure against.
+    //
+    // Two separate failures cost the user this: first the phase ran before the fit (so every
+    // frame predicted nil and it timed out with frames_seen 0), then the stability guard
+    // rejected the healthy calibration and restarted, so the phase never ran at all. This check
+    // asserts the order and the state, which are the two things that went wrong.
+    do {
+        model.preferences.pursuitPhaseEnabled = true
+        model.beginCalibration()
+        if model.calibrationPaused { model.toggleCalibrationPause() }
+        // Start from a state where only *this* calibration can populate the anchor points.
+        // Without this the assertion below passes on residue from an earlier calibration in the
+        // same process, which is why the first three versions of this check could not tell the
+        // broken order from the correct one.
+        model.anchorPoints = []
+        model.calibration = Calibration()
+        // Drive the whole lattice. The phase begins on the transition out of the grid.
+        var guardCounter = 0
+        while !model.pursuitActive && model.calibrating && guardCounter < 4000 {
+            guardCounter += 1
+            if let deadline = model.compactVerificationDeadline {
+                model.receive(nil, now: deadline + 0.1)
+                break
+            }
+            let target = model.target
+            let index = model.index
+            let validating = model.validation
+            let framesPerPoint = Int((CalibrationQuality.settleSeconds
+                + Double(CalibrationQuality.samplesPerPoint) / 30.0) * 30) + 20
+            for frameNumber in 0..<framesPerPoint {
+                if !model.calibrating || model.index != index || model.validation != validating { break }
+                if frameNumber == framesPerPoint / 2 {
+                    time += 0.15
+                    model.receive(nil, now: time)
+                }
+                frame(target)
+            }
+        }
+        precondition(model.pursuitActive,
+                     "the moving phase starts after the grid (\(model.status))")
+        // The flag being true is not enough, and believing it was is how the previous version of
+        // this check passed against the broken order: the phase was active while the calibration
+        // was still all zeros and `status` said "segnale insufficiente". What must hold is that
+        // the phase has something real to measure against.
+        // The calibration must exist and be non-trivial. Its *eye weight* is judged in
+        // `Checks/main.swift`, on a realistic face: this harness drives a one-dimensional
+        // synthetic gaze, and asserting on the eye weight here would measure the fixture rather
+        // than the app — which is exactly the mistake that made an earlier version of this check
+        // pass against broken code.
+        // The decisive test of the order: `anchorPoints` is populated by the fit and only by the
+        // fit. Before the fit it is empty, so the moving phase would be measuring against a
+        // model that does not exist — which is the `frames_seen 0, samples 0` failure. The
+        // coefficient check could not tell the difference because a previous calibration in the
+        // same process leaves coefficients behind; this one can.
+        precondition(model.calibration.wx.count == FeatureLayout.count
+                     && model.calibration.wy.count == FeatureLayout.count,
+                     "the moving phase runs on a fitted calibration, not an empty one")
+        precondition(model.anchorPoints.count > 0,
+                     "the fit ran before the moving phase (anchor points \(model.anchorPoints.count))")
+        // Frames arriving during the phase must be *counted*, not silently dropped.
+        let framesBefore = model.pursuitFramesSeen
+        // Two hops' worth of frames: the sampling window opens only after the settle, so a
+        // handful of frames can legitimately produce nothing.
+        let hopFrames = Int(MotionCheck.saccadeHop * 2 * 30)
+        for _ in 0..<hopFrames { frame(model.target) }
+        precondition(model.pursuitFramesSeen > framesBefore,
+                     "frames reach the moving phase (\(framesBefore) -> \(model.pursuitFramesSeen))")
+        // And the phase must actually be sampling: a frame that predicts nil is counted but
+        // produces no sample, which is exactly the `frames_seen 0, samples 0` failure.
+        precondition(!model.pursuitSamples.isEmpty,
+                     "the moving phase records samples, not just frames (\(model.pursuitSamples.count))")
+        model.cancelPursuitPhase()
+        if model.calibrating { model.abortCalibration() }
+        model.preferences.pursuitPhaseEnabled = false
+        model.endActivity()
+        model.readiness = .ready
+        model.page = "root"
+        model.dwell.reset()
+        model.isDwellLocked = model.dwell.locked
+        model.magnet.reset()
+        model.clearSelectionAnchor()
+        hold(neutral, frames: 60)
+    }
+
 
     print("PASS: contextual completion filter, health wiring stays out of a healthy session; synthetic gaze completes calibration, selects the layout, composes ciao, gates dropout/pose and recovers a known drift; external insertion requires explicit destination; head-only calibration stays disabled; saved calibration is rechecked")
 

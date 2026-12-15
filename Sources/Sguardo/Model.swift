@@ -40,7 +40,107 @@ struct Tile: Identifiable {
     /// True when automatic camera recovery gave up: the System page then shows a retry tile
     /// the gaze can actually reach, instead of a menu item that needs a mouse.
     @Published var showRetryTile = false
-    @Published var calibrating = true
+
+    /// The single authority on what the app is doing.
+    ///
+    /// Every boolean that used to describe the flow separately is now a *derived read* of this
+    /// one value. They remain as computed properties so call sites keep working, but none can be
+    /// set independently — which is what made "paused and moving at the same time" reachable, and
+    /// then real. See `ActivityMachine`.
+    @Published private(set) var machine = ActivityMachine(mapping: .unavailable)
+
+    /// True while any calibration stage runs.
+    var calibrating: Bool { machine.activity.isCalibration }
+    /// The user asked for a break inside a calibration.
+    var calibrationPaused: Bool { machine.isPaused }
+    /// The saccade pass is running.
+    var pursuitActive: Bool {
+        if case .calibrating(.moving) = machine.activity { return true }
+        return false
+    }
+    /// The standalone moving-target diagnostic is running.
+    var motionActive: Bool {
+        if case .motionCheck = machine.activity { return true }
+        return false
+    }
+    /// The guided test is running.
+    var guidedActive: Bool {
+        if case .guidedTest = machine.activity { return true }
+        return false
+    }
+    /// Pages that exist to repair a broken mapping, and must therefore work without one.
+    var isRepairPage: Bool { page == "calibration" || page == "preferences" }
+
+    /// True when the board is white: only during a calibration, and only if the setting says so.
+    /// One predicate, because the background and the text colour were computed separately and a
+    /// disagreement makes the text invisible.
+    var usesWhiteBoard: Bool { calibrating && calibrationUsesWhiteBackground }
+
+    /// The stage of the calibration in progress, for the status line.
+    var calibrationStage: Activity.CalibrationStage? { machine.activity.stage }
+    /// May the keyboard fire a key? One question, one place.
+    var selectionAllowed: Bool { machine.allowsSelection }
+
+    // MARK: - Transitions
+    //
+    // Every flow starts and ends through one of these. The flows used to set two flags by hand
+    // (`motionActive = true; calibrating = true`), which is precisely how they could disagree.
+
+    /// Starts a calibration, including the initial one. Refused while any flow owns the camera.
+    @discardableResult
+    func beginActivityCalibration() -> Bool {
+        let started = machine.startCalibration()
+        if !started {
+            DiagnosticLog.shared.info(.calibration, "activity_refused", [
+                "requested": "calibration", "current": machine.activity.label
+            ])
+        }
+        return started
+    }
+
+    /// Enters a calibration stage, if a calibration is genuinely running.
+    @discardableResult
+    func enterCalibrationStage(_ stage: Activity.CalibrationStage) -> Bool {
+        machine.enter(stage)
+    }
+
+    /// Ends the calibration and states what the mapping is worth.
+    func endCalibrationActivity(savedMappingAvailable: Bool) {
+        machine.endCalibration(savedMappingAvailable: savedMappingAvailable)
+        syncMappingFromMachine()
+    }
+
+    /// The calibration succeeded.
+    func finishCalibrationActivity() {
+        machine.finishCalibration()
+        syncMappingFromMachine()
+    }
+
+    @discardableResult
+    func beginMotionActivity() -> Bool { machine.startMotionCheck() }
+    @discardableResult
+    func beginGuidedActivity() -> Bool { machine.startGuidedTest() }
+    func endActivity() { machine.endFlow() }
+
+    /// Pauses or resumes a calibration; returns the stage to rebuild on resume.
+    func pauseCalibrationActivity() -> Bool { machine.pauseCalibration() }
+    func resumeCalibrationActivity() -> Activity.CalibrationStage? { machine.resumeCalibration() }
+
+    /// Keeps `readiness`, the legacy view of the mapping, in step with the machine.
+    private func syncMappingFromMachine() {
+        switch machine.mapping {
+        case .ready: readiness = .ready
+        case .unverified: readiness = .verifyingSaved
+        case .unavailable: readiness = .needsCalibration
+        }
+    }
+
+    /// Sets the mapping's worth from the machine's side, so `readiness` never drifts from it.
+    func setMappingState(_ state: MappingState) {
+        machine.setMapping(state)
+        syncMappingFromMachine()
+    }
+
     @Published var target = Point(0.15, 0.2)
     @Published var calibrationMessage = "Guarda il punto. Non muovere intenzionalmente la testa."
     @Published var precision = "Non misurata"
@@ -61,6 +161,11 @@ struct Tile: Identifiable {
         }
     }
     @Published var isDwellLocked = true
+    /// Calibration is running but the user asked for a break.
+    ///
+    /// Separate from `isPaused`, which belongs to the keyboard: a pause of the *keyboard* must
+    /// not exist while calibrating (there is no keyboard), and a pause of a *calibration* must
+    /// not leave the keyboard in a state it will resume into later.
     @Published private(set) var systemOneFast = false
     @Published var elapsed = 0.0
     @Published var calibrationProgress = 0.0
@@ -72,6 +177,8 @@ struct Tile: Identifiable {
     /// Magnetic pull strength while enabled; `0` disables the snap entirely.
     @Published private(set) var snapPull = 0.82
     @Published private(set) var snapEnabled = true
+    /// White calibration background. See the comment on `boardBackground` in App.swift.
+    @Published private(set) var calibrationUsesWhiteBackground = true
     /// Whether the keyboard spends a tile on sentence prediction.
     @Published private(set) var sentenceAssistEnabled = true
     /// Region last captured by the magnet; used by diagnostics.
@@ -82,6 +189,10 @@ struct Tile: Identifiable {
     /// Region chosen by the last activation, and where the gaze was when it fired.
     /// Release is measured from that point, so the user does not have to travel back to the
     /// neutral strip after every selection — a nudge to the next key is enough.
+    /// What was chosen last, for the visual echo. `selectionToken` increments so choosing the
+    /// same key twice still animates.
+    @Published private(set) var lastSelectionEcho: String?
+    @Published private(set) var selectionToken = 0
     private var lastSelectedTile: Int?
     private var lastSelectionPoint: Point?
     /// When the last tile fired. Used to expire the repeat block even if the gaze stays on
@@ -168,6 +279,7 @@ struct Tile: Identifiable {
         snapEnabled = defaults.bool(forKey: SguardoSettings.snapEnabled)
         snapPull = min(1, max(0.2, defaults.double(forKey: SguardoSettings.snapPull)))
         sentenceAssistEnabled = defaults.bool(forKey: SguardoSettings.sentenceAssist)
+        calibrationUsesWhiteBackground = defaults.bool(forKey: SguardoSettings.whiteCalibration)
         magnet = MagneticSnap(pull: snapEnabled ? snapPull : 0)
         preferences.comfort = defaults.bool(forKey: SguardoSettings.comfort)
         preferences.longerDwell = defaults.bool(forKey: SguardoSettings.longerDwell)
@@ -186,7 +298,8 @@ struct Tile: Identifiable {
     @Published var contextSuggestionEnabled = false
 
     // Guided test state; see GuidedFlow.swift.
-    @Published var guidedActive = false
+    /// True when the drift check is due and should be offered on the System page.
+    @Published var driftAnchorDue = false
     @Published var guidedReport: GuidedTest.Report?
     @Published var guidedTarget = Point(0.5, 0.5)
     var guidedPhaseIndex = 0
@@ -198,6 +311,8 @@ struct Tile: Identifiable {
     var guidedWritingStart: Double?
     var guidedWritingCharsAtStart = 0
     var guidedActions = 0
+    /// Periodic drift anchoring: decides when to offer the two-point check.
+    var driftSchedule = DriftSchedule()
     var guidedLastCountedActivation: String?
     /// Private storage and bookkeeping for the contextual completion.
     var contextReadingStorage: String?
@@ -225,7 +340,6 @@ struct Tile: Identifiable {
     // Motion check state (see MotionFlow.swift).
     var motionSamples: [(time: Double, target: Point, reported: Point)] = []
     var motionStart: Double?
-    @Published var motionActive = false
     @Published var motionResult: MotionCheck.Result?
     var validation = false
     var retriedValidationRegion: Int?
@@ -235,14 +349,80 @@ struct Tile: Identifiable {
     var validationFeatures: [([Double], Point)] = []
     var layout: CalibrationQuality.Layout = .spacious
     var baseline = [Double]()
+    /// Per-point trust from collection spread; feeds the robust fit.
+    var rowWeights = [Double]()
+    /// The calibration points kept for the transactional guard: an online update must not make
+    /// the base mapping worse on the points it was fitted from.
+    var anchorPoints: [(features: [Double], target: Point)] = []
+    /// Learns the mapping from confirmed selections. See OnlineCalibration.
+    var online = OnlineCalibration()
+    /// Whether the online correction is used. Off by default: it changes behaviour over time,
+    /// and that must be a choice.
+    @Published private(set) var onlineCalibrationEnabled = false
     var calibrationRetry: Task<Void, Never>?
     var compactVerificationDeadline: Double?
     var recheckingSavedCalibration = false
     var driftTimeout: Task<Void, Never>?
+    /// How many consecutive drift checks have been attempted in this session. A failed check
+    /// retries once before the app asks for a full calibration.
+    var driftAttempts = 0
+    /// When a calibration was last restarted because the window geometry changed. See
+    /// `handleWindowGeometryChange`: the white panel makes every calibration a geometry change.
+    var lastCalibrationRestart = 0.0
+    /// Fits performed in the current calibration. Bounded so a non-converging fit cannot loop:
+    /// the log showed five fits in twenty seconds, each dropping one point, never reaching the
+    /// verification. See `refitCalibration`.
+    var fitAttempts = 0
+    /// Throttles the "waiting for a retry" notice, so it does not churn the status line.
+    var lastRetryNotice = 0.0
+    /// Frames that arrived while a drift anchor was being collected. Distinguishes "the camera
+    /// saw nothing" from "the eye was not settled enough": with no face this stays at zero and
+    /// the failure is a camera or posture problem, not a measurement one.
+    var driftFramesSeen = 0
+    /// Frames rejected during a drift anchor, by reason, so a failed check can say why.
+    var driftRejections: [String: Int] = [:]
+    // Moving phase of calibration (see PursuitFlow).
+    @Published var pursuitResult: MotionCheck.SaccadeResult?
+    @Published var pursuitNote = ""
+    var pursuitSamples: [(time: Double, target: Point, reported: Point)] = []
+    var pursuitStart: Double?
+    /// When the moving pass began, on the wall clock. The dot's animation is driven by this and
+    /// not by frame arrival, so a camera stall cannot freeze the stimulus.
+    var pursuitStartedAt: Double = 0
+    var pursuitFilter = AdaptiveFilter()
+    var pursuitTimeout: Task<Void, Never>?
+    var pursuitFramesSeen = 0
+    /// The saccade pass replaced the circle: jumps measure latency without the eye's own lag.
+    var useSaccadePass = false
+    @Published var pursuitLatency: MotionCheck.SaccadeResult?
+    /// Scalar applied to every prediction, from the measured gain. 1 = no correction.
+    @Published var pursuitGainFactor = 1.0
+
+    /// A dedicated smoother for the drift fixations.
+    ///
+    /// The check used to sample the raw mapping output, one frame at a time: a 6-7% noisy
+    /// instrument asked to measure a 1-2% offset. Ten consecutive filtered frames describe a
+    /// fixation; the raw samples describe the sensor. Kept separate from `filter` so a
+    /// verification never perturbs the pointer state it is verifying.
+    var driftFilter = AdaptiveFilter()
     var driftAnchor: Int?
     var driftSamples: [Point] = []
+    /// Samples for each drift anchor in turn; three anchors are needed for the witness check.
+    var driftAnchors: [[Point]] = []
     var firstAnchorSamples: [Point] = []
-    var driftOffset = Point(0, 0)
+    /// Drift as a similarity transform (scale, rotation, translation), not a bare translation.
+    /// Leaning back moves the prediction away from the screen centre; rolling the head swings
+    /// the corners. A translation can express neither, and leaves an error that grows towards
+    /// the edges of the screen — the "right in the middle, wrong at the sides" failure.
+    var driftTransform = DriftTransform.identity
+    /// Translation part only, kept for the status line and the existing checks.
+    var driftOffset: Point { Point(driftTransform.tx, driftTransform.ty) }
+    /// The measured part of the mapping error a linear model cannot express: a bilinear field
+    /// of residuals sampled on the calibration lattice. Nil until a calibration produces one
+    /// that beats its own held-out points.
+    @Published var residualField: ResidualSurface?
+    /// Why the field was accepted or refused, shown in the log and the settings screen.
+    var residualFieldNote = ""
     var recent = [Point](), lastValid = 0.0, lastSample = 0.0, timer: Timer?, started = false
     var appChoices = [NSRunningApplication](), appOffset = 0
     var lastEvidence = [Double]()
@@ -251,18 +431,23 @@ struct Tile: Identifiable {
         guard !started else { return }
         started = true
         if demo {
-            calibrating = false
             calibration.error = 0.1
             status = "Demo con mouse o tastiera. Webcam e inserimento esterno disattivati."
             return
         }
         foreground = NSApp.isActive
+        // Ask for Accessibility on first launch. It was only asked from the menu, so the app
+        // could run for days without ever being able to write into another app, with no signal
+        // beyond a line of text nobody had opened the menu to read.
+        requestAccessibilityOnce()
         if let profile = activeCalibrationProfile, let saved = CalibrationStore.load(profile) {
             calibration = saved.calibration
             baseline = saved.baseline
             layout = saved.layout
             precision = saved.precision
-            readiness = .verifyingSaved
+            residualField = saved.residualField
+            // A saved profile is *unverified* until this session's geometry has checked it.
+            setMappingState(.unverified)
             beginDriftCheck(checkingSavedCalibration: true)
             status = "Verifica rapida della calibrazione salvata."
             stats.log("calibration_loaded", ["layout": saved.layoutRaw, "fit_error": round(calibration.error * 10000) / 10000])
@@ -312,7 +497,12 @@ struct Tile: Identifiable {
                 guard let self else { return }
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - self.lastSample > 0.3 { self.handleTrackingGap(now: now) }
-                self.checkCompactVerificationDeadline(now: now)
+                // A paused calibration must not be ended by a timer. The receive path already
+                // returns early on pause "so nothing completes while the user is not looking",
+                // but this deadline lives on a Timer and fired through the pause, ending the
+                // calibration during a break.
+                if !self.calibrationPaused { self.checkCompactVerificationDeadline(now: now) }
+                self.offerDriftAnchorIfDue(now: now)
                 self.refreshDiagnostics(now: now)
             }
         }
@@ -320,17 +510,42 @@ struct Tile: Identifiable {
 
     func handleWindowGeometryChange() {
         guard started, !demo else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // The machine decides whether a restart is legal, so the rule lives in one place and is
+        // covered by its own checks instead of by a guard copied into this function.
+        let hasSamples = stageStart != nil || !rows.isEmpty || !firstAnchorSamples.isEmpty
         if calibrating {
-            // Moving before the first sample is harmless. Never mix samples across geometries.
-            guard stageStart != nil || !rows.isEmpty || !firstAnchorSamples.isEmpty else { return }
+            guard machine.shouldRestartForGeometry(samplesCollected: hasSamples,
+                                                   sinceLastRestart: now - lastCalibrationRestart) else {
+                return
+            }
+            lastCalibrationRestart = now
+            DiagnosticLog.shared.info(.calibration, "restart_geometry", [
+                "rows": rows.count, "activity": machine.activity.label
+            ])
+            // Close the flow *before* starting it again: `beginCalibration` refuses while a
+            // calibration owns the camera, which is what stopped the four-restarts-in-700-ms
+            // loop. Without this the restart was silently refused and the calibration kept
+            // collecting samples tied to the old window geometry — caught by the composition
+            // check, not by a session.
+            endCalibrationActivity(savedMappingAvailable: false)
+            // Restart only because a calibration was already running. The call that follows used
+            // to sit *outside* this block, so merely dragging the window started a full eighty
+            // seconds of calibration and discarded the mapping — with the user's text still on
+            // screen, mid-sentence. A geometry change can only invalidate a calibration; it can
+            // never ask for one.
+            beginCalibration()
         }
-        beginCalibration()
     }
 
     func setForeground(_ active: Bool) {
         guard active != foreground else { return }
         DiagnosticLog.shared.info(.session, "foreground", ["active": active, "paused": isPaused])
         foreground = active
+        // The machine keeps its own copy for `allowsSelection` and `consumesFrames`. It was never
+        // updated, so those two always believed the app was frontmost: wiring selection to the
+        // machine would have fired keys while the user was in another app.
+        machine.setForeground(active)
         resetTracking()
         // Coming back to the app must not leave a dead "Riprendi" tile behind: the gaze
         // cannot reach it while the app is not frontmost, so returning is the resume.
@@ -372,8 +587,7 @@ struct Tile: Identifiable {
             // AXIsProcessTrustedWithOptions only works reliably for notarized apps. For a
             // local development build macOS silently ignores it, so also offer the pane and
             // say exactly what to do: add the app with "+" (not a switch) and then relaunch.
-            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            requestAccessibilityOnce()
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
         }
         let camText = cam == .authorized ? "Fotocamera: OK" : "Fotocamera: richiesta/non autorizzata"
@@ -383,6 +597,28 @@ struct Tile: Identifiable {
         status = "\(camText) · \(axText)"
         stats.log("permissions_checked", ["camera_authorized": cam == .authorized, "accessibility": ax,
                                          "bundle_path": Bundle.main.bundleURL.path])
+    }
+
+    /// Asks macOS for the Accessibility permission, at most once per install.
+    ///
+    /// The user reported that the app never asked. It did not: the request only ran from
+    /// "Controlla permessi" in the menu, so unless someone opened that menu and clicked, the
+    /// system prompt was never shown and the app silently could not write into other apps.
+    ///
+    /// Asked once, on the first launch that is not the demo, and remembered with a key that is
+    /// also cleared by "Dimentica tutto" so the diagnostic path is repeatable. A permission
+    /// prompt is a system dialog with no "no": it must not reappear on every launch and train
+    /// the user to dismiss it without reading.
+    private func requestAccessibilityOnce() {
+        let key = "sguardo.accessibilityAsked"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        DiagnosticLog.shared.info(.session, "accessibility_prompt", [
+            "granted": AXIsProcessTrusted(),
+            "bundle": Bundle.main.bundleURL.path
+        ])
     }
 
     /// True when Sguardo may write into other apps. Re-evaluated on every check because
@@ -406,6 +642,7 @@ struct Tile: Identifiable {
         snapPull = min(1, max(0.2, defaults.double(forKey: SguardoSettings.snapPull)))
         magnet = MagneticSnap(pull: snapEnabled ? snapPull : 0)
         sentenceAssistEnabled = defaults.bool(forKey: SguardoSettings.sentenceAssist)
+        calibrationUsesWhiteBackground = defaults.bool(forKey: SguardoSettings.whiteCalibration)
         preferences.comfort = defaults.bool(forKey: SguardoSettings.comfort)
         preferences.longerDwell = defaults.bool(forKey: SguardoSettings.longerDwell)
         preferences.preferLargeTargets = defaults.bool(forKey: SguardoSettings.largeTargets)
@@ -435,35 +672,61 @@ struct Tile: Identifiable {
 
     /// True only when a mapping exists and has been verified for the current geometry.
     /// Read by `receive` before any activation.
-    var isReady: Bool { readiness == .ready }
+    var isReady: Bool { machine.mapping.allowsSelection }
+
+    /// The machine's view of the mapping, kept as one read so `readiness` cannot be the one
+    /// that is consulted by mistake.
+    var mapping: MappingState { machine.mapping }
 
     /// Leaves calibration and returns to a usable keyboard. A saved profile is only *offered*
     /// for verification, never adopted silently: selecting on an unverified mapping is
     /// guesswork and it is exactly the state the audit called out.
+    /// Leaves whatever flow is running.
+    ///
+    /// One escape hatch for every flow, because Escape used to mean "abort a calibration" only:
+    /// during a guided test or the motion check it did nothing at all, and those flows draw no
+    /// keyboard, so the only exit was a tile that was not on screen. The user was trapped.
+    func abortCurrentFlow() {
+        switch machine.activity {
+        case .idle:
+            return
+        case .calibrating:
+            abortCalibration()
+        case .guidedTest:
+            cancelGuidedTest()
+        case .motionCheck:
+            cancelMotionCheck()
+        }
+    }
+
     func abortCalibration() {
         calibrationRetry?.cancel()
         calibrationRetry = nil
         driftTimeout?.cancel()
         driftTimeout = nil
         driftAnchor = nil
+        driftAttempts = 0
         compactVerificationDeadline = nil
         recheckingSavedCalibration = false
         resetTracking()
-        calibrating = false
-        if let profile = activeCalibrationProfile, let saved = CalibrationStore.load(profile) {
+        // Leaving a calibration always states what the mapping is worth afterwards, from one
+        // place. Reading the disk here and setting `readiness` separately is how an aborted
+        // calibration could leave selection enabled on a stale profile.
+        let saved = activeCalibrationProfile.flatMap { CalibrationStore.load($0) }
+        endCalibrationActivity(savedMappingAvailable: saved != nil)
+        if let saved {
             calibration = saved.calibration
             baseline = saved.baseline
             layout = saved.layout
             precision = saved.precision
+            residualField = saved.residualField
             page = "calibration"
-            readiness = .verifyingSaved
-            // Offer the check, do not assume it passed. The drift check is the same two-anchor
-            // test startup uses, so an aborted calibration ends in a verifiable state.
+            // Offer the check, do not assume it passed. The drift check is the same test startup
+            // uses, so an aborted calibration ends in a verifiable state.
             status = "Calibrazione annullata. C'è una calibrazione salvata del \(Self.calibrationDateFormatter.string(from: saved.savedAt)): verificala con Verifica rapida."
         } else {
             layout = .unavailable
             page = "calibration"
-            readiness = .needsCalibration
             status = "Calibrazione annullata e nessuna calibrazione salvata. Fissa Ricalibra quando puoi."
         }
         stats.log("calibration_aborted", ["offeredSaved": activeCalibrationProfile != nil])
@@ -504,7 +767,56 @@ struct Tile: Identifiable {
     /// rate" into a measurement instead of a guess.
     func noteCorrection() {
         qualityTracker.recordCorrection()
+        // The user rejected the last selection, so the samples gathered recently describe a
+        // state that produced an error. They are dropped, not used as a negative correction.
+        online.recordRejected(time: ProcessInfo.processInfo.systemUptime)
         stats.log("selection_corrected", ["tremor": round(tremor * 10000) / 10000])
+    }
+
+    /// Records a confirmed selection for the online calibration, and commits an update when
+    /// enough observations agree.
+    private func recordOnlineObservation(tile: Int, features: [Double], predicted: Point,
+                                         uncertainty: Double, time: Double) {
+        guard onlineCalibrationEnabled, isReady, !calibrating else { return }
+        guard tiles.indices.contains(tile) else { return }
+        let region = regions.indices.contains(tile) ? regions[tile] : nil
+        guard let region else { return }
+        let centre = Point(region.x + region.w / 2, region.y + region.h / 2)
+        online.recordConfirmed(features: features, predicted: predicted, target: centre,
+                               uncertainty: uncertainty, time: time)
+        guard online.canAttemptUpdate else { return }
+
+        let before = anchorError(withOffset: Point(0, 0))
+        let committed = online.commitIfSupported(
+            anchorErrorBefore: before,
+            anchorErrorAfter: { candidate in self.anchorError(withOffset: candidate) })
+        if committed {
+            status = "Mappatura corretta dalle tue conferme: \(online.summary)"
+            DiagnosticLog.shared.info(.calibration, "online_calibration_committed",
+                                      ["offset_x": online.offset.x, "offset_y": online.offset.y,
+                                       "samples": online.sampleCount])
+        }
+    }
+
+    /// How noisy a drift fixation is allowed to be before it is refused.
+    ///
+    /// Derived from this calibration's own error instead of a constant. A fixation cannot be
+    /// quieter than the instrument, and the previous fixed 0.030 gate was below this user's
+    /// measured 6.7%: it refused every anchor, on every launch, forever.
+    var driftSpreadLimit: Double {
+        let measured = calibration.error.isFinite ? calibration.error : 0.030
+        return min(0.120, max(0.030, measured * 1.2))
+    }
+
+    /// Fit error on the original calibration points after adding `offset` to the mapping.
+    private func anchorError(withOffset offset: Point) -> Double {
+        guard !anchorPoints.isEmpty else { return calibration.error }
+        let total = anchorPoints.reduce(0.0) { sum, anchor in
+            guard let predicted = calibration.predict(anchor.features) else { return sum + 1 }
+            let corrected = Point(predicted.x + offset.x, predicted.y + offset.y)
+            return sum + pow(corrected.distance(anchor.target), 2)
+        }
+        return sqrt(total / Double(anchorPoints.count))
     }
 
     /// Adjusts how firmly the magnet holds a key, *in memory only*.
@@ -567,7 +879,16 @@ struct Tile: Identifiable {
         beginCalibration()
     }
 
+    /// Guards against a calibration being restarted by the very geometry change it caused.
+    ///
+    /// The log shows four `begin` events in 700 ms. The chain: `beginCalibration` shows the white
+    /// panel, the panel change resizes the board, `didResize` calls this method, and the guard
+    /// "nothing collected yet, so moving is harmless" let it through — because a calibration
+    /// that has just started has collected nothing. Each restart caused another resize. The
+    /// single guard below is the one that was missing: a restart is only honoured when there is
+    /// really something to discard.
     private func handleTrackingGap(now: Double) {
+        if driftAnchor != nil { driftRejections["no_frame", default: 0] += 1 }
         if now - lastSample > 0.3 {
             DiagnosticLog.shared.detail(.tracking, "tracking_gap",
                                          ["gap_s": ((now - lastSample) * 100).rounded() / 100,
@@ -674,6 +995,9 @@ struct Tile: Identifiable {
     func forgetPersonal() {
         PersonalStore.forget()
         personal = PersonalModel()
+        // Forget the "already asked" flag too, so the permission prompt can be reproduced when
+        // someone is diagnosing why insertion into another app does not work.
+        UserDefaults.standard.removeObject(forKey: "sguardo.accessibilityAsked")
         stats.log("personal_forgotten", [:])
         status = "Ho dimenticato tutto ciò che avevo imparato su di te."
     }
@@ -681,6 +1005,14 @@ struct Tile: Identifiable {
     func receive(_ o: Observation?, frameStart: Double? = nil,
                  now: Double = ProcessInfo.processInfo.systemUptime) {
         guard foreground else { return }
+        // A paused calibration consumes nothing: no sample, no deadline, no repair, no timer.
+        // Checked before anything else on purpose. A break is a break — the camera and the
+        // window stay live, and that is all. Leaving the watchdog or the compact-verification
+        // deadline running would end the calibration while the user had their eyes closed.
+        if calibrationPaused {
+            if let o { driftFilter.update(Point(0.5, 0.5), time: o.time) }
+            return
+        }
         feedHealth(o, processingDelay: frameStart.map { now - $0 } ?? 0, now: now)
         evaluateRepairOutcome(now: now)
         persistPersonalIfNeeded(now: now)
@@ -723,18 +1055,56 @@ struct Tile: Identifiable {
             if let raw = calibration.predict(o.features) { collectMotion(raw, time: o.time) }
             return
         }
-        if calibrating && driftAnchor == nil {
+        if pursuitActive {
             result = .accepted
-            if calibrationRetry == nil { collect(o) }
+            // Raw prediction: the pursuit measures the mapping, so it must not be given a
+            // mapping already corrected by the quantity it is measuring.
+            if let raw = calibration.predict(o.features) { collectPursuit(raw, time: o.time) }
             return
         }
-        guard let raw = calibration.predict(o.features) else { return }
+        if calibrating && driftAnchor == nil {
+            result = .accepted
+            // A pending retry means the calibration is about to be restarted; collecting into
+            // it is pointless. The first version *silently* discarded every sample, so the grid
+            // sat at point 1 with a live-looking progress bar — the user could not tell that
+            // nothing was being recorded.
+            if calibrationRetry == nil {
+                collect(o)
+            } else if collected.isEmpty, stageStart == nil, now - lastRetryNotice > 3 {
+                lastRetryNotice = now
+                status = "Pausa prima di ripartire: la calibrazione ricomincia tra poco."
+            }
+            return
+        }
+        guard let predicted = calibration.predict(o.features) else { return }
+        // The online correction is a translation learned from the user's confirmed selections.
+        let raw = online.correct(predicted)
         // Compare exactly the pose columns, by index. `suffix(6)` started including the eyelid
         // when that feature was appended, so a face that merely looked down was rejected as
         // "head moved": the guard has to name the columns it means.
         let pose = FeatureLayout.poseIndices
-        guard baseline.count == o.features.count,
-              pose.allSatisfy({ abs(baseline[$0] - o.features[$0]) < 0.14 }) else {
+        // The length check and the comparisons must not be in the same condition. They were,
+        // and the else-branch then indexed `baseline[a]` with the same indices the guard had just
+        // rejected: as soon as the counts disagreed, the "report why" branch crashed with
+        // `Index out of range` instead of reporting anything. Reproduced from the crash report
+        // (Model.swift:929, SIGTRAP, EXC_BREAKPOINT) — the app died the moment a frame arrived
+        // whose feature count differed from the baseline, which is exactly what happens after a
+        // calibration is restarted or aborted mid-session.
+        guard baseline.count == o.features.count, o.features.count >= FeatureLayout.count else {
+            result = .rejectedPose
+            // Say the shape mismatch instead of guessing at a pose difference that cannot be
+            // computed. This is a real state (a stale baseline), not noise, and it must be
+            // visible: it means calibration has not completed for this session.
+            DiagnosticLog.shared.warning(.tracking, "feature_shape_mismatch", [
+                "baseline": baseline.count, "features": o.features.count,
+                "expected": FeatureLayout.count, "calibrating": calibrating,
+                "readiness": String(describing: readiness)
+            ])
+            status = "Il modello non corrisponde al segnale: ricalibra (o annulla con Esc)."
+            resetTracking()
+            return
+        }
+        guard pose.allSatisfy({ abs(baseline[$0] - o.features[$0]) < 0.14 }) else {
             result = .rejectedPose
             let diffs: [Double] = pose.map { (a: Int) in
                 (abs(baseline[a] - o.features[a]) * 1000).rounded() / 1000
@@ -745,11 +1115,33 @@ struct Tile: Identifiable {
             return
         }
         result = .accepted
+        // Order matters, and it is the order of the two causes:
+        //  1. the residual field corrects a *fixed* error of the linear mapping (lens, screen
+        //     perspective, off-axis eye) — it is a property of the geometry, so it applies to
+        //     the mapped point directly;
+        //  2. the drift transform corrects a *change* of that geometry (head moved, posture
+        //     shifted) — it acts on the corrected point.
+        // Applying them the other way round would let a scale correction change which part of
+        // the field is sampled, which is not what a head movement does.
+        // The measured gain of the moving phase, applied to every prediction. It corrects a
+        // mapping that under- or over-shoots, which no static point can reveal.
+        let gained = pursuitGainFactor == 1 ? raw
+            : Point(raw.x * pursuitGainFactor, raw.y * pursuitGainFactor)
+        let mapped = residualField.map { $0.correct(gained) } ?? gained
         if let anchor = driftAnchor {
-            collectDrift(raw, time: o.time, anchor: anchor)
+            driftFramesSeen += 1
+            // The anchor measures where the mapping — including the field — puts the gaze.
+            // Measuring the raw prediction here and correcting the field-corrected one would
+            // attribute the field's own offset to drift and remove the field's benefit.
+            //
+            // Smoothed, not raw: the whole point of the filter is that one frame is mostly
+            // noise. The transform in force is deliberately *not* applied — a drift measurement
+            // is absolute, so the correction that comes out of it replaces the old one rather
+            // than composing with it.
+            collectDrift(driftFilter.update(mapped, time: o.time), time: o.time, anchor: anchor)
             return
         }
-        let p = Point(raw.x + driftOffset.x, raw.y + driftOffset.y)
+        let p = driftTransform.apply(mapped)
         if now - lastValid > 0.5 {
             filter.reset(); magnet.reset(); recent = []; rawRecent = []
         }
@@ -841,7 +1233,10 @@ struct Tile: Identifiable {
         // block never outlives the pause it protects because `parked` is pure geometry.
         let resendBlocked = parked
         let highlighted = rawInside && agrees && geometryAgrees && enabled && !resendBlocked
-        let accepted = isReady && highlighted && settled && candidateMass > 0.38 && margin > 0.10
+        // A repair page must be usable while the mapping is broken: that is why the user is
+        // looking at it. Everywhere else, selection needs a verified mapping.
+        let selectionAllowed = isReady || (mapping.allowsSelectionWithoutMapping && isRepairPage)
+        let accepted = selectionAllowed && highlighted && settled && candidateMass > 0.38 && margin > 0.10
         hover = highlighted ? tileID : nil
         lastEvidence = masses
         // A blocked tile is not merely "not accepted": any dwell already in progress on it
@@ -857,13 +1252,25 @@ struct Tile: Identifiable {
         systemOneFast = decision.isFastPath
         let duration = sessionQualityAdvice(duration: decision.dwellDuration, now: o.time)
         dwellDuration = duration
+        // While locked, a longer fixation on the tile arms the keyboard, so the eyes never
+        // have to travel to the neutral strip. `accepted` already requires the same
+        // probability, settling and readiness a normal selection needs, so the longer hold is
+        // the only extra cost — and it only applies to a tile the user is really looking at.
+        let armingDuration = dwell.locked ? duration * Dwell.armingMultiplier : nil
         if let action = dwell.update(id, time: o.time, duration: duration,
-                                     released: released, neutral: neutral), let tile = Int(action) {
+                                     released: released, neutral: neutral,
+                                     armingDuration: armingDuration), let tile = Int(action) {
             lastSelectedTile = tile
+            lastSelectionEcho = tiles.indices.contains(tile) ? tiles[tile].title : nil
+            selectionToken += 1
             lastSelectionPoint = p
             lastSelectionTime = o.time
             qualityTracker.recordSelection(at: o.time, confirmed: true)
             personal.observeDwell(duration)
+            recordOnlineObservation(tile: tile, features: o.features, predicted: p,
+                                    uncertainty: regionList.indices.contains(tile)
+                                        ? min(regionList[tile].w, regionList[tile].h) / 2 : 0.09,
+                                    time: o.time)
             lastSelectionRegion = regionList.indices.contains(tile) ? regionList[tile] : nil
             // A selected tile does not establish where the user meant to look.
             // Only the explicit two-point check may alter the drift offset.

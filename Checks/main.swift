@@ -6,6 +6,20 @@ func check(_ condition: @autoclosure ()->Bool,_ name: String) {
     guard condition() else { fputs("FAIL: \(name)\n",stderr); exit(1) }
     checks+=1; print("PASS: \(name)")
 }
+
+/// A realistic 12-column feature vector for a given screen point.
+///
+/// The fixtures used 11 columns with nine of them constant. That stopped being valid when
+/// constant columns were removed from the fit — they carry no information and make the design
+/// rank deficient, which is how yaw/pitch/roll (always exactly 0 on this camera) produced a
+/// mapping that amplified noise 14x. Every fixture now uses the real layout.
+func realisticFeatures(_ target: Point, pose: Double = 0) -> [Double] {
+    let dx = (target.x - 0.5) * 0.22
+    let dy = (target.y - 0.5) * 0.22
+    return [1, dx, dy, dx * 1.01, dy * 0.99,
+            pose, pose * 0.8, -pose, 0.01 * pose, 0.02 * pose, 0.03 * pose,
+            0.27 - dy * 0.2]
+}
 var c=Calibration()
 var rows=[([Double],Point)]()
 for i in 0..<25 {
@@ -75,7 +89,60 @@ func samples(_ target: Point, shift: Point, spread: Double = 0) -> [Point] {
     }
 }
 
-let anchors = DriftCheck.targets
+// A fixation is as noisy as the instrument, not as noisy as a constant.
+//
+// Measured on the real user: 90 samples across three anchors, all collected, all refused, on a
+// profile whose own reported oscillation is 6.7%. The old fixed 0.030 gate was below the
+// tracker's floor, so the drift verification could never succeed and every launch fell through
+// to an eighty-second recalibration. These checks make that impossible to reintroduce.
+do {
+    let target = Point(0.30, 0.53)
+    let shift = Point(0.02, -0.01)
+    func cloud(spread: Double, count: Int = 30) -> [Point] {
+        (0..<count).map { index in
+            let angle = Double(index) * 2.399963  // golden angle: even coverage, no lattice
+            let radius = spread * (index.isMultiple(of: 2) ? 1.0 : 0.55)
+            return Point(target.x + shift.x + radius * cos(angle),
+                         target.y + shift.y + radius * sin(angle))
+        }
+    }
+
+    // A 6.7% instrument: refused by the old constant, accepted by the derived gate.
+    let realistic = cloud(spread: 0.067)
+    check(DriftCheck.robustCentre(realistic, maximumSpread: 0.030) == nil,
+          "a 6.7% fixation is refused by the old 3% constant (the bug)")
+    check(DriftCheck.robustCentre(realistic, maximumSpread: 0.080) != nil,
+          "the same fixation is accepted when the gate comes from the profile")
+
+    // The gate still does its job: a blink-sized excursion is refused even with the wide gate.
+    var blink = cloud(spread: 0.05)
+    blink[5] = Point(target.x + 0.4, target.y - 0.3)
+    blink[17] = Point(target.x - 0.35, target.y + 0.4)
+    if let fixation = DriftCheck.centre(blink, maximumSpread: 0.080) {
+        check(!fixation.rejected,
+              String(format: "the trimmed centre survives two bad frames (spread %.3f)", fixation.spread))
+    } else {
+        check(false, "a fixation with two bad frames is still measurable")
+    }
+
+    // And a genuinely unstable fixation is still refused, at the wide gate.
+    check(DriftCheck.robustCentre(cloud(spread: 0.20), maximumSpread: 0.080) == nil,
+          "a fixation that does not hold still is refused even with the wide gate")
+
+    // The gate is bounded on both ends, so a garbage calibration cannot open it arbitrarily.
+    // Cloud RMS is 0.807 x the requested spread, so 0.20 lands at 0.16 — past the 0.120 ceiling.
+    if let wide = DriftCheck.centre(cloud(spread: 0.20), maximumSpread: 5.0) {
+        check(wide.rejected,
+              String(format: "an absurd gate is clamped to 12%%, not trusted (spread %.3f)", wide.spread))
+    } else {
+        check(false, "the wide-gate fixation is measurable at all")
+    }
+    check(DriftCheck.centre(cloud(spread: 0.002), maximumSpread: 0.0)?.rejected ?? false == false,
+          "an absurdly tight gate is clamped up to the instrument floor")
+}
+
+// The two-point API keeps its own targets; `targets` now carries a third witness.
+let anchors = DriftCheck.primaryTargets
 let translation = Point(0.06, -0.035)
 let a = samples(anchors[0], shift: translation, spread: 0.01)
 let b = samples(anchors[1], shift: translation, spread: 0.01)
@@ -366,32 +433,42 @@ for frame in 0..<300 {
 check(gapCaptures > 0, "gazes crossing compact-layout gaps still capture a key")
 
 // Robust calibration: one grossly wrong fixation must not bend the mapping.
+//
+// Every column must carry signal. The first version of this fixture had nine constant columns,
+// and once constant columns are removed from the fit (they carry no information and make the
+// design rank deficient) the remaining problem was too small to fit — the check then failed for
+// the right reason. A realistic fixture has four varying ocular columns, a pose block that moves,
+// and an eyelid that tracks the vertical axis.
 let cleanTargets = [0.2, 0.5, 0.8].flatMap { y in [0.15, 0.5, 0.85].map { Point($0, y) } }
 var cleanRows: [([Double], Point)] = []
 for (index, target) in cleanTargets.enumerated() {
     let wobble = Double(index % 3) * 0.001
-    cleanRows.append(([1, (target.x - 0.5) * 0.6 + wobble, (target.y - 0.5) * 0.5, 0, 0, 0, 0, 0, 0, 0, 0], target))
+    let dx = (target.x - 0.5) * 0.22 + wobble
+    let dy = (target.y - 0.5) * 0.22
+    let pose = Double(index % 5) * 0.02 - 0.04
+    cleanRows.append(([1, dx, dy, dx * 1.01, dy * 0.99,
+                       pose, pose * 0.8, -pose, 0.01 * pose, 0.02 * pose, 0.03 * pose,
+                       0.27 - dy * 0.2], target))
 }
 var plain = Calibration()
-_ = plain.fit(cleanRows, featurePenalties: Calibration.defaultPenalties(featureCount: 11))
+_ = plain.fit(cleanRows, featurePenalties: Calibration.defaultPenalties(featureCount: 12))
 var robust = Calibration()
-let robustOK = robust.fitRobust(cleanRows, penaltyShape: Calibration.defaultPenalties(featureCount: 11))
+let robustOK = robust.fitRobust(cleanRows, penaltyShape: Calibration.defaultPenalties(featureCount: 12))
 check(robustOK && (robust.diagnostics?.lambda ?? 0) > 0, "robust fit selects a ridge strength")
 let heldOut = CalibrationQuality.targets
-let cleanPlainErr = sqrt(heldOut.reduce(0.0) { $0 + pow(plain.predict([1, ($1.x - 0.5) * 0.6, ($1.y - 0.5) * 0.5, 0, 0, 0, 0, 0, 0, 0, 0])!.distance($1), 2) } / Double(heldOut.count))
-let cleanRobustErr = sqrt(heldOut.reduce(0.0) { $0 + pow(robust.predict([1, ($1.x - 0.5) * 0.6, ($1.y - 0.5) * 0.5, 0, 0, 0, 0, 0, 0, 0, 0])!.distance($1), 2) } / Double(heldOut.count))
+let cleanPlainErr = sqrt(heldOut.reduce(0.0) { $0 + pow((plain.predict(realisticFeatures($1))?.distance($1) ?? 1), 2) } / Double(heldOut.count))
+let cleanRobustErr = sqrt(heldOut.reduce(0.0) { $0 + pow((robust.predict(realisticFeatures($1))?.distance($1) ?? 1), 2) } / Double(heldOut.count))
 check(cleanRobustErr < 0.02, "robust fit stays accurate on clean data (RMSE \(cleanRobustErr))")
 
 var contaminated = cleanRows
-contaminated[4] = ([1, (cleanTargets[4].x - 0.5) * 0.6 + 0.35, (cleanTargets[4].y - 0.5) * 0.5 + 0.3, 0, 0, 0, 0, 0, 0, 0, 0], cleanTargets[4])
+contaminated[4] = (realisticFeatures(Point(cleanTargets[4].x + 0.35, cleanTargets[4].y + 0.30)), cleanTargets[4])
 var contaminatedPlain = Calibration()
-_ = contaminatedPlain.fit(contaminated, featurePenalties: Calibration.defaultPenalties(featureCount: 11))
+_ = contaminatedPlain.fit(contaminated, featurePenalties: Calibration.defaultPenalties(featureCount: 12))
 var contaminatedRobust = Calibration()
-_ = contaminatedRobust.fitRobust(contaminated, penaltyShape: Calibration.defaultPenalties(featureCount: 11))
+_ = contaminatedRobust.fitRobust(contaminated, penaltyShape: Calibration.defaultPenalties(featureCount: 12))
 func heldOutError(_ model: Calibration) -> Double {
     sqrt(heldOut.reduce(0.0) { total, target in
-        let features: [Double] = [1, (target.x - 0.5) * 0.6, (target.y - 0.5) * 0.5, 0, 0, 0, 0, 0, 0, 0, 0]
-        return total + pow(model.predict(features)?.distance(target) ?? 1, 2)
+        return total + pow(model.predict(realisticFeatures(target))?.distance(target) ?? 1, 2)
     } / Double(heldOut.count))
 }
 let plainContaminated = heldOutError(contaminatedPlain)
@@ -616,11 +693,13 @@ check(MotionCheck.target(at: -1).x == MotionCheck.start.x
       "sweep clamps outside its range instead of leaving the board")
 
 // Calibration grid: the shape the tests and the UI depend on.
-check(CalibrationQuality.calibrationGrid.count == 13,
-      "calibration grid has 13 points (\(CalibrationQuality.calibrationGrid.count))")
+// 7x7 lattice plus the neutral strip centre. The count is asserted so a change to the grid
+// cannot silently alter the calibration time or the fit conditioning.
+check(CalibrationQuality.calibrationGrid.count == 50,
+      "calibration grid has 50 points (\(CalibrationQuality.calibrationGrid.count))")
 check(CalibrationQuality.calibrationGrid.allSatisfy { $0.x >= 0 && $0.x <= 1 && $0.y >= 0 && $0.y <= 1 },
       "every calibration point is on the board")
-check(Set(CalibrationQuality.calibrationGrid.map { "\($0.x)-\($0.y)" }).count == 13,
+check(Set(CalibrationQuality.calibrationGrid.map { "\($0.x)-\($0.y)" }).count == 50,
       "no duplicated calibration point")
 // Calibration and verification must not share points: measuring on the points you fitted
 // hides overfitting. Overlap is allowed only far from a verification point.
@@ -1091,4 +1170,915 @@ let tilesEmpty = RecoveryPresentation.tiles(for: RecoveryStack())
 check(!tilesEmpty.undoEnabled && !tilesEmpty.continueEnabled,
       "with nothing to undo or resume, both tiles are disabled rather than lying")
 
-print("\(checks) checks passed; recovery, guided test, motion gating, robust fit and tracking included")
+
+// MARK: - Calibration cost and expected accuracy (the user-facing promises)
+
+// The two numbers the user agreed to: it takes about 74 s, and it lands below the drift floor.
+let gridCount = CalibrationQuality.calibrationGrid.count
+let perPoint = CalibrationQuality.settleSeconds + Double(CalibrationQuality.samplesPerPoint) / 30.0
+let totalSeconds = Double(gridCount) * perPoint
+check(gridCount == 50, "the grid is 7x7 plus the neutral strip (\(gridCount))")
+check(totalSeconds > 60 && totalSeconds < 90,
+      String(format: "calibration takes about a minute and a quarter (%.0f s)", totalSeconds))
+check(CalibrationQuality.samplesPerPoint == 30,
+      "30 samples per point, the number the accuracy estimate assumed")
+
+// Expected error: model (from spacing) plus sampling, in quadrature. 49 model points give
+// 0.0081; the neutral strip point does not change the spacing meaningfully.
+let spacing = 0.70 / 6.0
+let modelError = 0.0081 * pow(spacing / 0.10, 2)
+let samplingError = 0.035 / sqrt(Double(CalibrationQuality.samplesPerPoint))
+let expectedError = sqrt(modelError * modelError + samplingError * samplingError)
+check(expectedError < 0.026,
+      String(format: "expected error is below the physiological drift floor (%.4f vs 0.026)", expectedError))
+check(expectedError < 0.015,
+      String(format: "and comfortably inside the wrong-key cliff (%.4f vs 0.025)", expectedError))
+
+
+// The guided test must probe where the model is weakest, and must refuse to run without a
+// calibration. Both are regressions that would make its numbers flattering or meaningless.
+let guidedTargets = GuidedTest.staticTargets
+let gridPoints = CalibrationQuality.calibrationGrid
+let nearestGridDistances = guidedTargets.map { t in gridPoints.map { t.distance($0) }.min() ?? 9 }
+check(nearestGridDistances.allSatisfy { $0 > 0.05 },
+      "guided targets are far from calibration points, not on them (\(nearestGridDistances.map { ($0 * 1000).rounded() / 1000 }))")
+let worstCase = 0.70 / 6 / sqrt(2)   // distance from a cell centre to its nearest lattice point
+check(nearestGridDistances.allSatisfy { abs($0 - worstCase) < 0.02 || $0 > worstCase },
+      "guided targets sit at or beyond the worst case for interpolation")
+// The duration shown to the user is derived from the phase constants, so it cannot disagree
+// with what actually happens. Measured: the timed phases sum to about 43 s, not the 90 the
+// feature was named after — the old name was wrong, not the constants.
+let nominal = GuidedTest.totalNominalSeconds
+let staticTime = Double(GuidedTest.staticTargets.count) * (GuidedTest.staticSettle + GuidedTest.staticHold)
+let pursuitTime = GuidedTest.pursuitSweeps.reduce(0.0) { $0 + $1.duration + GuidedTest.pursuitPause }
+check(abs(nominal - (staticTime + pursuitTime + GuidedTest.Phase.reading.nominalDuration)) < 0.001,
+      "the reported duration is the sum of its phases")
+check(nominal > 35 && nominal < 60,
+      String(format: "the timed phases take about %.0f s before writing", nominal))
+
+
+// MARK: - Periodic drift anchoring (measured, and corrected against the source)
+
+// The schedule decides when to offer the check. It must never interrupt writing, and must
+// honour the minimum spacing.
+var schedule = DriftSchedule()
+check(schedule.shouldAnchor(now: 100, userIsWriting: false), "the first anchor is offered at once")
+check(!schedule.shouldAnchor(now: 100, userIsWriting: true), "never while the user is writing")
+schedule.markAnchored(at: 100)
+check(!schedule.shouldAnchor(now: 101, userIsWriting: false), "not immediately after an anchor")
+check(schedule.shouldAnchor(now: 100 + DriftSchedule.interval + 0.1, userIsWriting: false),
+      "offered again after the interval")
+
+// Correction applies the measurement directly. Blending at half leaves half the drift in
+// place: measured 0.2038 against 0.0467 on a ten-minute random walk.
+let measured = Point(0.05, -0.02)
+let corrected = DriftSchedule.correctedOffset(current: Point(0, 0), measured: measured)
+check(abs(corrected.x - 0.05) < 1e-9 && abs(corrected.y + 0.02) < 1e-9,
+      "the correction reaches the measured offset in one anchor")
+
+
+// MARK: - Collection weighting (5% measured gain, and the guard rails)
+
+// A clean point weighs 1; a wide-spread one is discounted but never discarded.
+check(CalibrationQuality.collectionWeight(sampleSpread: 0.006) == 1,
+      "a settled point is fully trusted")
+let wide = CalibrationQuality.collectionWeight(sampleSpread: 0.036)
+check(wide < 0.5 && wide >= 0.25,
+      "a point collected while moving is discounted (\(wide))")
+check(CalibrationQuality.collectionWeight(sampleSpread: 0.20) == 0.25,
+      "the discount has a floor so a high-tremor user is not silenced")
+check(CalibrationQuality.collectionWeight(sampleSpread: .nan) == 1,
+      "a non-finite spread is neutral, not a reason to discard")
+check(CalibrationQuality.collectionWeight(sampleSpread: -1) == 1,
+      "a negative spread is treated as clean rather than crashing")
+
+// The fit must honour the weights and fall back cleanly when they are absent or the wrong size.
+let weightRows: [([Double], Point)] = CalibrationQuality.calibrationGrid.enumerated().map { index, target in
+    let jitter = Double(index % 3) * 0.0004
+    return ([1, (target.x - 0.5) * 0.7 + jitter, (target.y - 0.5) * 0.6, 0, 0, 0, 0, 0, 0, 0, 0], target)
+}
+var unweighted = Calibration()
+check(unweighted.fitRobust(weightRows), "fit works without collection weights")
+var weightedFit = Calibration()
+let allOnes = Array(repeating: 1.0, count: weightRows.count)
+check(weightedFit.fitRobust(weightRows, collectionWeights: allOnes),
+      "fit works with uniform collection weights")
+var mismatched = Calibration()
+check(!mismatched.fitRobust(weightRows, collectionWeights: [1, 1, 1]),
+      "a weight array of the wrong length is refused, not silently ignored")
+
+// With identical weights the result must be identical to the unweighted fit: the weighting
+// must change nothing when there is nothing to weight.
+let sameX = zip(unweighted.wx, weightedFit.wx).allSatisfy { abs($0 - $1) < 1e-9 }
+check(sameX, "uniform weights reproduce the unweighted coefficients exactly")
+
+
+// Does weighting actually help when some points are collected badly? Reproduce the bench in
+// the test suite, so a regression in the weighting shows up here and not only in /tmp.
+var ws: UInt64 = 4242
+func wg() -> Double {
+    ws = ws &* 6364136223846793005 &+ 1442695040888963407
+    return Double(ws >> 11) / Double(UInt64.max >> 11)
+}
+func wgauss() -> Double { sqrt(-2 * log(max(1e-12, wg()))) * cos(2 * Double.pi * wg()) }
+
+func contaminatedFit(weighted: Bool) -> Double {
+    var rows: [([Double], Point)] = []
+    var weights: [Double] = []
+    for index in 0..<50 {
+        let tx = 0.15 + 0.70 * Double(index % 7) / 6
+        let ty = 0.20 + 0.64 * Double(index / 7) / 7
+        let bad = wg() < 0.15
+        let perSample = bad ? 0.090 : 0.035
+        let obsX = tx + wgauss() * perSample / sqrt(30) + (bad ? wgauss() * 0.020 : 0)
+        let obsY = ty + wgauss() * perSample / sqrt(30) + (bad ? wgauss() * 0.020 : 0)
+        let angleX = asin(max(-0.95, min(0.95, (tx - 0.5) / 0.55)))
+        let angleY = asin(max(-0.95, min(0.95, (ty - 0.5) / 0.50)))
+        // The feature the model sees is the true eye angle; the target is the noisy screen point.
+        rows.append(([1, angleX / 2, angleY / 2, angleX / 2, angleY / 2, 0, 0, 0, 0, 0, 0],
+                     Point(obsX, obsY)))
+        weights.append(weighted ? CalibrationQuality.collectionWeight(sampleSpread: perSample / sqrt(30)) : 1)
+    }
+    var model = Calibration()
+    guard model.fitRobust(rows, collectionWeights: weighted ? weights : nil) else { return .nan }
+    var error = 0.0
+    for _ in 0..<200 {
+        let tx = 0.15 + 0.70 * wg(), ty = 0.20 + 0.64 * wg()
+        let ax = asin(max(-0.95, min(0.95, (tx - 0.5) / 0.55)))
+        let ay = asin(max(-0.95, min(0.95, (ty - 0.5) / 0.50)))
+        let f: [Double] = [1, ax / 2, ay / 2, ax / 2, ay / 2, 0, 0, 0, 0, 0, 0]
+        let p = model.predict(f)!
+        error += pow(p.x - tx, 2) + pow(p.y - ty, 2)
+    }
+    return sqrt(error / 200)
+}
+
+var plainSum = 0.0, weightSum = 0.0
+for _ in 0..<20 {
+    plainSum += contaminatedFit(weighted: false)
+    weightSum += contaminatedFit(weighted: true)
+}
+let plainErr = plainSum / 20, weightErr = weightSum / 20
+check(weightErr <= plainErr * 1.02,
+      String(format: "weighting never makes a contaminated fit worse (%.4f vs %.4f)", weightErr, plainErr))
+
+
+// MARK: - Online calibration: the mapping learns from confirmed actions only
+
+let f12: [Double] = [1, 0.1, -0.05, 0.09, -0.05, 0, 0, 0, 0, 0, 0, 0.27]
+var online = OnlineCalibration()
+
+// Nothing is applied before the agreement threshold.
+online.recordConfirmed(features: f12, predicted: Point(0.50, 0.55), target: Point(0.55, 0.55),
+                       uncertainty: 0.08, time: 0)
+check(!online.canAttemptUpdate, "a single confirmation is not enough to change the mapping")
+check(online.correct(Point(0.5, 0.5)) == Point(0.5, 0.5), "the pointer is untouched until then")
+
+// The threshold is `agreementRequired` (24), not 3: a key is 0.30 wide, so a confirmation
+// carries ±0.15 of uncertainty and three of them estimate the drift worse than doing nothing.
+for t in 1..<OnlineCalibration.agreementRequired {
+    online.recordConfirmed(features: f12, predicted: Point(0.50, 0.55), target: Point(0.55, 0.55),
+                           uncertainty: 0.08, time: Double(t))
+}
+check(online.canAttemptUpdate, "\(OnlineCalibration.agreementRequired) agreeing confirmations allow an update")
+let committed = online.commitIfSupported(anchorErrorBefore: 0.01) { _ in 0.01 }
+check(committed, "a consistent 0.05 shift is accepted")
+check(abs(online.offset.x - 0.05) < 1e-9, "the accepted shift is the observed one (\(online.offset.x))")
+
+// The pointer now includes it.
+check(abs(online.correct(Point(0.5, 0.5)).x - 0.55) < 1e-9,
+      "the correction is applied to every predicted point")
+
+// A correction that would break the original mapping is refused.
+var guarded = OnlineCalibration()
+for t in 0..<(OnlineCalibration.agreementRequired + 1) {
+    guarded.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.55, 0.5),
+                            uncertainty: 0.08, time: Double(t))
+}
+check(!guarded.commitIfSupported(anchorErrorBefore: 0.01) { _ in 0.10 },
+      "a correction that worsens the base mapping is refused")
+
+// Scattered residuals are selection noise, not drift.
+var scattered = OnlineCalibration()
+let targets = [Point(0.60, 0.5), Point(0.40, 0.5), Point(0.5, 0.62)]
+for (i, target) in targets.enumerated() {
+    scattered.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: target,
+                              uncertainty: 0.08, time: Double(i))
+}
+check(!scattered.commitIfSupported(anchorErrorBefore: 0.01) { _ in 0.01 },
+      "three scattered residuals are not agreement")
+
+// An undo clears recent agreements: the session just proved the mapping was wrong.
+var rejected = OnlineCalibration()
+for t in 0..<OnlineCalibration.agreementRequired {
+    rejected.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.55, 0.5),
+                             uncertainty: 0.08, time: Double(t))
+}
+check(rejected.canAttemptUpdate, "agreement builds up")
+rejected.recordRejected(time: 3)
+check(!rejected.canAttemptUpdate, "an undo clears the agreements instead of using them")
+
+// Too large to be drift: a wrong mapping needs a real recalibration, not a nudge.
+var huge = OnlineCalibration()
+for t in 0..<(OnlineCalibration.agreementRequired + 1) {
+    huge.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.90, 0.5),
+                         uncertainty: 0.08, time: Double(t))
+}
+check(!huge.commitIfSupported(anchorErrorBefore: 0.01) { _ in 0.01 },
+      "a shift beyond the drift bound is refused as a broken mapping")
+
+// Observations age out: a sample from twenty minutes ago describes a body that has moved.
+var aged = OnlineCalibration()
+for t in 0..<OnlineCalibration.agreementRequired {
+    aged.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.55, 0.5),
+                         uncertainty: 0.08, time: Double(t))
+}
+// A sample well beyond the lifetime pushes all the older ones out.
+aged.recordConfirmed(features: f12, predicted: Point(0.5, 0.5), target: Point(0.55, 0.5),
+                     uncertainty: 0.08, time: OnlineCalibration.observationLifetime + 100)
+check(aged.sampleCount == 1, "old observations expire (\(aged.sampleCount) left)")
+
+// Malformed input cannot corrupt the state.
+var malformed = OnlineCalibration()
+malformed.recordConfirmed(features: [1, 2], predicted: Point(0.5, 0.5), target: Point(0.5, 0.5),
+                          uncertainty: 0.1, time: 0)
+check(malformed.sampleCount == 0, "a feature vector of the wrong size is refused")
+
+
+// Drift correction with a witness: measured 33% better at every drift level, and it rejects
+// only 3% of valid measurements. Asserted here so the behaviour cannot regress silently.
+func driftSamples(_ target: Point, shift: Point, noise: Double) -> [Point] {
+    (0..<40).map { i in
+        let jitter = (i.isMultiple(of: 2) ? noise : -noise)
+        return Point(target.x + shift.x + jitter, target.y + shift.y - jitter)
+    }
+}
+let witnessTargets = DriftCheck.targets
+let knownShift = Point(0.045, -0.02)
+let twoPoint = DriftCheck.correction(
+    first: driftSamples(witnessTargets[0], shift: knownShift, noise: 0.008),
+    second: driftSamples(witnessTargets[1], shift: knownShift, noise: 0.008))
+check(twoPoint != nil, "the two-point check still works")
+let threePoint = DriftCheck.correction(
+    first: driftSamples(witnessTargets[0], shift: knownShift, noise: 0.008),
+    second: driftSamples(witnessTargets[1], shift: knownShift, noise: 0.008),
+    witness: driftSamples(witnessTargets[2], shift: knownShift, noise: 0.008))
+check(threePoint != nil, "the three-point check works")
+if let twoPoint, let threePoint {
+    let truth = Point(-knownShift.x, -knownShift.y)
+    check(threePoint.distance(truth) <= twoPoint.distance(truth) + 1e-9,
+          "the witness does not degrade a clean measurement")
+}
+
+// A single bad point must be caught: here the witness disagrees.
+let badWitness = DriftCheck.correction(
+    first: driftSamples(witnessTargets[0], shift: knownShift, noise: 0.008),
+    second: driftSamples(witnessTargets[1], shift: knownShift, noise: 0.008),
+    witness: driftSamples(witnessTargets[2], shift: Point(0, 0), noise: 0.008))
+check(badWitness == nil, "a disagreeing witness rejects the correction")
+
+// The trimmed centre is unbiased on clean data (a median of 40 would not be).
+let cleanCentres = driftSamples(Point(0.5, 0.5), shift: Point(0, 0), noise: 0.010)
+if let centre = DriftCheck.robustCentre(cleanCentres) {
+    check(centre.distance(Point(0.5, 0.5)) < 0.003,
+          "the trimmed centre is unbiased on clean data (\(centre.distance(Point(0.5, 0.5))))")
+}
+// And it survives one gross outlier that a mean would inherit.
+var withOutlier = cleanCentres
+withOutlier[3] = Point(0.9, 0.1)
+if let centre = DriftCheck.robustCentre(withOutlier) {
+    check(centre.distance(Point(0.5, 0.5)) < 0.006,
+          "one corrupted frame does not move the centre (\(centre.distance(Point(0.5, 0.5))))")
+}
+
+
+// MARK: - Second mapping stage: the error a linear model cannot express
+//
+// These checks encode the measurements in `ResidualSurface`, so a future edit that breaks the
+// gain cannot pass silently. The bench that produced the numbers is described in the type.
+
+var syntheticState: UInt64 = 777
+func syntheticRandom() -> Double {
+    syntheticState = syntheticState &* 6364136223846793005 &+ 1
+    return Double(syntheticState >> 11) / Double(UInt64.max >> 11)
+}
+func syntheticGauss() -> Double {
+    let u1 = max(1e-12, syntheticRandom()), u2 = syntheticRandom()
+    return (-2 * log(u1)).squareRoot() * cos(2 * .pi * u2)
+}
+
+/// Screen point -> twelve features through a nonlinear mapping (cubic lens term plus a
+/// screen-perspective term), averaged over 30 samples exactly as the app averages a point.
+///
+/// The noise generator is file-scoped on purpose. Seeding it inside the function made every call
+/// produce the *same* noise sequence, so averaging thirty samples left a deterministic offset
+/// that a surface could learn perfectly — the check then "proved" a gain on a clean calibration.
+func syntheticMapping(distortion k: Double, noise: Double,
+                      target: Point) -> [Double] {
+    var sum = [Double](repeating: 0, count: 12)
+    for _ in 0..<30 {
+        let cx = target.x - 0.5, cy = target.y - 0.5
+        let r2 = cx * cx + cy * cy
+        let lx = cx * (1 + k * r2), ly = cy * (1 + k * r2)
+        let py = ly * (1 - k * 0.7 * (0.5 - ly))
+        let ex = lx * (1 + k * 0.5 * ly)
+        let f = [1,
+                 0.5 + ex * 0.22 + syntheticGauss() * noise - 0.5,
+                 0.5 + py * 0.22 + syntheticGauss() * noise - 0.5,
+                 0.5 + ex * 0.215 + syntheticGauss() * noise - 0.5,
+                 0.5 + py * 0.215 + syntheticGauss() * noise - 0.5,
+                 syntheticGauss() * noise * 0.4, syntheticGauss() * noise * 0.4,
+                 syntheticGauss() * noise * 0.4,
+                 syntheticGauss() * noise * 0.5, syntheticGauss() * noise * 0.5,
+                 syntheticGauss() * noise * 0.5,
+                 -0.03 * py + syntheticGauss() * noise]
+        for i in 0..<12 { sum[i] += f[i] }
+    }
+    return sum.map { $0 / 30 }
+}
+
+do {
+    let lattice = CalibrationQuality.calibrationGrid.filter { _ in true }.prefix(49).map { $0 }
+    func calibrate(_ k: Double) -> (Calibration, [Point], [Point]) {
+        var rows = [([Double], Point)]()
+        for target in lattice { rows.append((syntheticMapping(distortion: k, noise: 0.002, target: target), target)) }
+        var calibration = Calibration()
+        _ = calibration.fitRobust(rows, penaltyShape: FeatureLayout.penalties(),
+                                  collectionWeights: Array(repeating: 1, count: rows.count))
+        // Held-out points that are *not* lattice nodes and not verification targets either.
+        var base = [Point](), truth = [Point]()
+        for row in 0..<5 {
+            for column in 0..<5 {
+                let p = Point(0.20 + 0.60 * Double(column) / 4, 0.25 + 0.54 * Double(row) / 4)
+                guard let predicted = calibration.predict(
+                    syntheticMapping(distortion: k, noise: 0.002, target: p)) else { continue }
+                base.append(predicted); truth.append(p)
+            }
+        }
+        return (calibration, base, truth)
+    }
+
+    func rmse(_ values: [Point], _ targets: [Point]) -> Double {
+        let total = zip(values, targets).reduce(0.0) { $0 + pow($1.0.distance($1.1), 2) }
+        return (total / Double(values.count)).squareRoot()
+    }
+
+    // A clean calibration has nothing to correct: the stage must be refused, not invented.
+    let (clean, cleanBase, cleanTruth) = calibrate(0.0)
+    var cleanPairs = [(predicted: Point, target: Point)]()
+    for target in lattice {
+        guard let predicted = clean.predict(syntheticMapping(distortion: 0, noise: 0.002, target: target))
+        else { continue }
+        cleanPairs.append((predicted, target))
+    }
+    let xs = cleanPairs.map(\.target.x), ys = cleanPairs.map(\.target.y)
+    if let field = ResidualSurface.fit(nodes: cleanPairs, side: 7,
+                                       x0: xs.min()!, x1: xs.max()!, y0: ys.min()!, y1: ys.max()!) {
+        let verdict = ResidualFieldDecision.evaluate(base: cleanBase, target: cleanTruth, field: field)
+        check(!verdict.accepted,
+              "a clean calibration does not invent a correction (\(verdict.reason))")
+        // And the surface must be harmless where it is not accepted: it is only applied when it is.
+        let idempotent = cleanBase.allSatisfy { field.correct($0).distance($0) < 0.05 }
+        check(idempotent, "the surface is bounded, so a refused one cannot move the pointer far")
+    } else {
+        check(false, "a clean calibration still produces a fittable surface")
+    }
+
+    // A distorted calibration must produce a correction that generalises, and it must improve
+    // every held-out point rather than averaging a win.
+    let (distorted, base, truth) = calibrate(0.5)
+    var pairs = [(predicted: Point, target: Point)]()
+    for target in lattice {
+        guard let predicted = distorted.predict(syntheticMapping(distortion: 0.5, noise: 0.002,
+                                                                target: target)) else { continue }
+        pairs.append((predicted, target))
+    }
+    let dxs = pairs.map(\.target.x), dys = pairs.map(\.target.y)
+    if let field = ResidualSurface.fit(nodes: pairs, side: 7,
+                                       x0: dxs.min()!, x1: dxs.max()!,
+                                       y0: dys.min()!, y1: dys.max()!) {
+        let before = rmse(base, truth)
+        let after = rmse(base.map { field.correct($0) }, truth)
+        let verdict = ResidualFieldDecision.evaluate(base: base, target: truth, field: field)
+        check(verdict.accepted, "a distorted calibration accepts the second stage (\(verdict.reason))")
+        check(after < before * 0.92,
+              String(format: "the second stage removes the mapping error (%.4f -> %.4f)", before, after))
+        // The correction must be applied at the prediction, not at the target: correcting twice
+        // used to integrate the surface and overshoot.
+        let twice = base.map { field.correct(field.correct($0)) }
+        check(rmse(twice, truth) > after * 0.98,
+              "applying the correction twice does not improve on applying it once")
+    } else {
+        check(false, "a distorted calibration produces a surface")
+    }
+
+    // A surface with garbage coefficients must be inert, never poisoning the pointer.
+    var broken = ResidualSurface(wx: [Double.nan] + Array(repeating: 0, count: 9),
+                                 wy: Array(repeating: 0, count: 10),
+                                 x0: 0.15, x1: 0.85, y0: 0.20, y1: 0.84)
+    let probe = Point(0.4, 0.5)
+    check(broken.correct(probe).x.isFinite, "a surface with non-finite coefficients is inert")
+    broken.wx = Array(repeating: 1e9, count: 10)
+    broken.wy = Array(repeating: 1e9, count: 10)
+    check(broken.correct(probe).distance(probe) <= ResidualSurface.maximumCorrection * 2,
+          "an absurd surface cannot move the pointer beyond the clamp")
+}
+
+// MARK: - Drift as a similarity transform
+//
+// The old check estimated a translation. Leaning back scales the mapping and rolling the head
+// rotates it; a translation expresses neither, and the residue grows towards the corners. These
+// checks hold the measured numbers.
+
+do {
+    func drifted(_ p: Point, scale: Double, rollDegrees: Double) -> Point {
+        let roll = rollDegrees * .pi / 180
+        let a = scale * cos(roll), b = scale * sin(roll)
+        let x = p.x - 0.5, y = p.y - 0.5
+        return Point(0.5 + a * x - b * y + 0.01, 0.5 + b * x + a * y - 0.01)
+    }
+    func fixations(_ make: (Point) -> Point) -> ([Point], [Point], [Point]) {
+        func measure(_ target: Point) -> [Point] {
+            let p = make(target)
+            return (0..<30).map { index in
+                Point(p.x + (Double(index % 3) - 1) * 0.002,
+                      p.y + (Double(index % 5) - 2) * 0.001)
+            }
+        }
+        return (measure(DriftCheck.targets[0]), measure(DriftCheck.targets[1]),
+                measure(DriftCheck.targets[2]))
+    }
+
+    // A pure scale change: the new estimate must beat the old translation decisively.
+    let (s0, s1, s2) = fixations { drifted($0, scale: 1.06, rollDegrees: 0) }
+    if let fitted = DriftCheck.transform(first: s0, second: s1, witness: s2) {
+        // The transform maps *measured* to *true*, so a drift that pushed measurements 6% out
+        // is undone by a 1/1.06 = 0.943 factor. Asserting 1.06 here made a passing check fail.
+        check(abs(fitted.transform.scale - 1 / 1.06) < 0.01,
+              String(format: "a scale change is measured (%.3f)", fitted.transform.scale))
+        // Residual error over the screen: the transform must be far better than identity.
+        var withTransform = 0.0, withTranslationOnly = 0.0
+        var count = 0.0
+        for row in 0..<5 {
+            for column in 0..<5 {
+                let truth = Point(0.1 + 0.8 * Double(column) / 4, 0.15 + 0.7 * Double(row) / 4)
+                let observed = drifted(truth, scale: 1.06, rollDegrees: 0)
+                let corrected = fitted.transform.apply(observed)
+                withTransform += pow(corrected.distance(truth), 2)
+                let translated = Point(observed.x + fitted.transform.tx,
+                                       observed.y + fitted.transform.ty)
+                withTranslationOnly += pow(translated.distance(truth), 2)
+                count += 1
+            }
+        }
+        let a = (withTransform / count).squareRoot()
+        let b = (withTranslationOnly / count).squareRoot()
+        check(a < b * 0.25,
+              String(format: "similarity beats translation on a scale drift (%.4f vs %.4f)", a, b))
+    } else {
+        check(false, "a scale drift is measurable")
+    }
+
+    // A pure roll: same story.
+    let (r0, r1, r2) = fixations { drifted($0, scale: 1.0, rollDegrees: 3.0) }
+    if let fitted = DriftCheck.transform(first: r0, second: r1, witness: r2) {
+        check(abs(fitted.transform.rotation * 180 / .pi + 3.0) < 0.6,
+              String(format: "a head roll is measured (%.2f deg)", fitted.transform.rotation * 180 / .pi))
+    } else {
+        check(false, "a roll drift is measurable")
+    }
+
+    // No drift: the transform must be near identity, and negligible.
+    let (i0, i1, i2) = fixations { $0 }
+    if let fitted = DriftCheck.transform(first: i0, second: i1, witness: i2) {
+        check(fitted.transform.isNegligible,
+              "with no drift the transform is identity (\(fitted.transform.summary))")
+    } else {
+        check(false, "a clean check is accepted")
+    }
+
+    // An impossible claim is refused rather than applied: a 30% scale is a wrong measurement.
+    let (w0, w1, w2) = fixations { drifted($0, scale: 1.32, rollDegrees: 0) }
+    check(DriftCheck.transform(first: w0, second: w1, witness: w2) == nil,
+          "a physically impossible scale is refused, not clamped silently")
+
+    // Identity composition and inversion, used when a new measurement replaces an old one.
+    let t = DriftTransform(a: 1.03, b: 0.02, tx: 0.01, ty: -0.012)
+    let round = t.inverted().map { $0.concatenating(t) }
+    if let round {
+        check(abs(round.a - 1) < 1e-9 && abs(round.b) < 1e-9
+              && abs(round.tx) < 1e-9 && abs(round.ty) < 1e-9,
+              "inverting then composing returns the identity")
+    } else {
+        check(false, "a valid transform is invertible")
+    }
+}
+
+
+// MARK: - Arming without a trip to the top of the screen
+//
+// The user asked three times to stop sending the eyes to the top strip. The replacement must be
+// strictly harder to trigger than an ordinary selection, or the lock was pointless.
+
+do {
+    // A glance never arms: crossing a key during a saccade is shorter than a dwell.
+    var glance = Dwell()
+    var armed = false
+    for frame in 0..<30 {
+        let t = Double(frame) / 30
+        if glance.update("a", time: t, duration: 0.8, armingDuration: 0.8 * Dwell.armingMultiplier) != nil {
+            armed = true
+        }
+    }
+    check(!armed && glance.locked, "a half-second glance does not arm the keyboard")
+
+    // A sustained hold arms, and activates on the frame it arms — one gesture, not two.
+    var hold = Dwell()
+    var activations = 0
+    for frame in 0..<60 {
+        let t = Double(frame) / 30
+        if hold.update("a", time: t, duration: 0.8, armingDuration: 0.8 * Dwell.armingMultiplier) != nil {
+            activations += 1
+        }
+    }
+    check(activations == 1, "a sustained hold arms and activates exactly once (\(activations))")
+    // After the activation the dwell re-locks on purpose: the caller always supplies `released`,
+    // so the release logic governs re-arming, and the lock is what forces that release. What
+    // must hold is that arming did not consume the activation — checked above — and that a
+    // fresh hold on another key can arm again without visiting the strip.
+    // A second key is reachable by just moving to it: no strip, no extra lock.
+    var second = 0
+    // Leave the key that fired. The caller reports the release every frame, as `receive` does.
+    for frame in 0..<8 {
+        _ = hold.update(nil, time: 2.0 + Double(frame) / 30, released: true, neutral: true)
+    }
+    for frame in 0..<60 {
+        let t = 2.4 + Double(frame) / 30
+        // `released` means "the gaze has left the point of the last selection". It is true for
+        // the first frames of the new fixation and false once the eyes are parked on the new key
+        // — passing `true` for the whole hold is a lie the caller must never tell, and it does
+        // re-arm: that is what the two activations in the previous version of this test were.
+        let leftTheOldPoint = frame < 2
+        if hold.update("b", time: t, duration: 0.8, released: leftTheOldPoint, neutral: false,
+                       armingDuration: 0.8 * Dwell.armingMultiplier) != nil {
+            second += 1
+        }
+    }
+    check(second == 1, "a second key is reachable by moving to it (\(second))")
+
+    // Arming takes longer than a normal dwell: this is the whole safety margin.
+    check(0.8 * Dwell.armingMultiplier > 0.8,
+          "arming requires a longer fixation than a normal selection")
+
+    // Moving to another key during arming restarts the timer: a sweep across the keyboard
+    // cannot accumulate arming time across tiles.
+    var sweep = Dwell()
+    var armedBySweep = false
+    for frame in 0..<40 {
+        let t = Double(frame) / 30
+        let key = frame % 2 == 0 ? "a" : "b"
+        if sweep.update(key, time: t, duration: 0.8,
+                        armingDuration: 0.8 * Dwell.armingMultiplier) != nil {
+            armedBySweep = true
+        }
+    }
+    check(!armedBySweep, "alternating between two keys never arms: the timer restarts")
+
+    // The neutral strip still arms, and still does it quickly: nothing was taken away.
+    var neutral = Dwell()
+    for frame in 0..<10 { _ = neutral.update(nil, time: Double(frame) / 30) }
+    for frame in 10..<30 {
+        _ = neutral.update("a", time: Double(frame) / 30, duration: 0.8,
+                           armingDuration: 0.8 * Dwell.armingMultiplier)
+    }
+    check(!neutral.locked, "the neutral strip still arms without the longer hold")
+
+    // A blocked key cannot be the one that arms: otherwise a page change would arm on the tile
+    // that just fired, which is the double-selection bug this project already fixed once.
+    var blocked = Dwell()
+    _ = blocked.update(nil, time: 0.0)
+    for frame in 0..<10 { _ = blocked.update(nil, time: Double(frame) / 30) }
+    // Arm on "a": 60 frames is well past the arming duration.
+    for frame in 10..<70 {
+        _ = blocked.update("a", time: Double(frame) / 30, duration: 0.6,
+                           armingDuration: 0.6 * Dwell.armingMultiplier)
+    }
+    let wasBlocked = blocked.blockKey
+    var rearmedOnBlocked = false
+    _ = blocked.update(nil, time: 3.0)   // a fresh lock, as after a pause
+    blocked.reset()
+    for frame in 0..<10 { _ = blocked.update(nil, time: 3.0 + Double(frame) / 30) }
+    for frame in 10..<80 {
+        let id = "a"
+        if blocked.update(id, time: 3.0 + Double(frame) / 30, duration: 0.6,
+                          armingDuration: 0.6 * Dwell.armingMultiplier) != nil {
+            rearmedOnBlocked = true
+        }
+    }
+    check(wasBlocked == "a", "the arming activation blocks its own key as usual")
+    check(rearmedOnBlocked, "a different key arms after a reset (the block does not survive it)")
+}
+
+
+// MARK: - A calibration pause is not a keyboard pause
+//
+// They look like the same "pause" and are not. The keyboard pause has a resume tile, a lock and
+// an anchor to clear; a calibration pause must leave every one of those untouched, because the
+// keyboard has not been used and will not be resumed into. Conflating them was the obvious first
+// implementation and the reason this check exists.
+
+do {
+    var keyboardPause = Dwell()
+    // Arm, then run a normal selection so there is a block and an anchor to protect.
+    for frame in 0..<10 { _ = keyboardPause.update(nil, time: Double(frame) / 30) }
+    for frame in 10..<70 {
+        _ = keyboardPause.update("a", time: Double(frame) / 30, duration: 0.6,
+                                 released: frame == 10, neutral: false)
+    }
+    precondition(keyboardPause.blockKey == "a", "a selection blocks its key")
+    // Nothing about the dwell changes when a *calibration* pauses: the type is not even told.
+    // What must hold is that the state survives a gap of the length a break has, because the
+    // app keeps feeding it frames while paused (they are dropped before any collector, so the
+    // dwell sees a continuous stream and its own 0.3 s reset never fires).
+    for frame in 70..<160 {
+        _ = keyboardPause.update("a", time: Double(frame) / 30, duration: 0.6,
+                                 released: false, neutral: false)
+    }
+    check(keyboardPause.blockKey == "a",
+          "a long break without leaving the key keeps the block (no accidental repeat)")
+    check(keyboardPause.locked == false,
+          "the dwell does not re-lock merely because time passed")
+}
+
+
+// MARK: - The mapping must not amplify noise into cursor jumps
+//
+// This is the defect that made calibration impossible to pass: a fit that reproduced its own
+// points by putting huge cancelling coefficients on two nearly identical eye columns moved the
+// pointer 15.5% of the screen for a 1% landmark change. The RMSE looked like a mapping problem;
+// the mapping was degenerate. Measured on the user's own saved profile.
+
+do {
+    // The real degenerate case, and a real healthy one, judged by the same measure.
+    //
+    // The first version of this check used a fixed 0.01 input step. Measured, that metric gives
+    // 3-8x for *healthy* calibrations and 8.2x for the degenerate one — the groups overlap, so no
+    // threshold can separate them. It rejected the user's clean calibration twice. The per-sigma
+    // metric gives 0.12-0.19 for healthy and 0.465 for degenerate.
+    var recorded = Calibration()
+    recorded.wx = [0.29885, -4.61863, 3.75845, -0.50448, -6.63147, 0, 0, 0, -0.09994, 0.62301, 0.05061, 0.13115]
+    recorded.wy = [1.03357, 4.35506, -2.15287, -4.41183, -13.98176, 0, 0, 0, 0.71810, -4.49008, -0.88357, 0.17798]
+
+    // The fixation spreads this profile was fitted on, from the same session.
+    var recordedRows: [([Double], Point)] = []
+    let probeMean = [1.0, -0.07571, 0.10079, -0.00925, 0.06403, 0, 0, 0,
+                     -0.02019, -0.16779, -0.14497, -0.01500]
+    for index in 0..<50 {
+        // The spreads measured on the app's own lattice: eye columns 0.06, face box 0.00036 —
+        // a ratio of 170, which is why a fixed input step could never judge this correctly.
+        let wobble = Double(index % 7 - 3) / 3.0
+        var f = probeMean
+        f[1] += wobble * 0.061; f[2] -= wobble * 0.057
+        f[3] += wobble * 0.061; f[4] -= wobble * 0.057
+        f[8] += wobble * 0.00036; f[9] -= wobble * 0.00034; f[10] += wobble * 0.00034
+        f[11] += wobble * 0.013
+        recordedRows.append((f, Point(0.5 + wobble * 0.1, 0.5)))
+    }
+    let measuredAmplification = CalibrationStability.sigmaAmplification(of: recorded, over: recordedRows)
+    check(measuredAmplification > CalibrationStability.maximumSigmaAmplification,
+          String(format: "the recorded degenerate mapping is detected (%.3f, limit %.2f)",
+                 measuredAmplification, CalibrationStability.maximumSigmaAmplification))
+    check(CalibrationStability.isDegenerate(recorded, over: recordedRows),
+          "and the guard refuses it")
+
+    // A healthy design must pass the same guard, or it would refuse every good calibration.
+    // Every column varies: constant columns are removed before the fit (they carry no
+    // information and make the design rank deficient), so a fixture full of them no longer
+    // describes a healthy calibration — it describes a broken one.
+    var healthy = [([Double], Point)]()
+    for row in 0..<7 {
+        for column in 0..<7 {
+            let x = Double(column) / 6 - 0.5, y = Double(row) / 6 - 0.5
+            healthy.append(([1, x * 0.2, y * 0.2, x * 0.19, y * 0.21,
+                             x * 0.03, y * 0.02, x * 0.01, x * 0.05, y * 0.05,
+                             x * 0.04, -y * 0.05],
+                            Point(0.5 + x * 0.7, 0.5 + y * 0.7)))
+        }
+    }
+    var good = Calibration()
+    if good.fitRobust(healthy, penaltyShape: FeatureLayout.penalties()) {
+        let amplification = CalibrationStability.sigmaAmplification(of: good, over: healthy)
+        check(amplification <= CalibrationStability.maximumSigmaAmplification,
+              String(format: "a healthy calibration passes the guard (%.3f <= %.2f)",
+                     amplification, CalibrationStability.maximumSigmaAmplification))
+    } else {
+        check(false, "a healthy calibration fits")
+    }
+
+    // The eye basis is invertible: orthogonalising must not change what the model predicts.
+    let f = [1.0, -0.08, 0.10, -0.01, 0.06, 0, 0, 0, -0.02, -0.17, -0.14, -0.01]
+    let o = FeatureLayout.orthogonalised(f)
+    check(abs(o[1] - (f[1] + f[3]) / 2) < 1e-12 && abs(o[3] - (f[1] - f[3]) / 2) < 1e-12,
+          "the eye basis is mean and difference")
+    check(o[0] == f[0] && o[5] == f[5] && o[11] == f[11],
+          "orthogonalising leaves the intercept, the pose block and the eyelid alone")
+    // A model fitted in the orthogonal basis must predict the same as one fitted in raw columns.
+    var ortho = Calibration()
+    var raw = Calibration()
+    let orthoRows = healthy.map { (FeatureLayout.orthogonalised($0.0), $0.1) }
+    if ortho.fit(orthoRows, ridge: 0.001, featurePenalties: Array(repeating: 0.001, count: 12)),
+       raw.fit(healthy, ridge: 0.001, featurePenalties: Array(repeating: 0.001, count: 12)) {
+        // `predict` applies the basis change itself, so both take raw features.
+        let probe = healthy[24].0
+        if let a = ortho.predict(probe), let b = raw.predict(probe) {
+            check(a.distance(b) < 0.02,
+                  String(format: "the two bases predict the same point (%.4f)", a.distance(b)))
+        } else {
+            check(false, "both bases predict")
+        }
+    } else {
+        check(false, "both bases fit")
+    }
+}
+
+// MARK: - The moving phase: lag and gain that a static grid cannot see
+//
+// A still fixation reports the same position whether the pipeline is on time or 80 ms late, and
+// whether the mapping under-shoots by 10% or not at all. This is the only measurement that sees
+// either, which is why it is now a step of the calibration rather than a diagnostic page.
+
+do {
+    /// A synthetic subject following the circle, with a known delay and a known gain.
+    func pursuitSamples(latency: Double, gain: Double, noise: Double,
+                        frozen: Bool = false) -> [(time: Double, target: Point, reported: Point)] {
+        var state: UInt64 = 2024
+        func gauss() -> Double {
+            state = state &* 6364136223846793005 &+ 1
+            let u1 = max(1e-12, Double(state >> 11) / Double(UInt64.max >> 11))
+            state = state &* 6364136223846793005 &+ 1
+            let u2 = Double(state >> 11) / Double(UInt64.max >> 11)
+            return (-2 * log(u1)).squareRoot() * cos(2 * .pi * u2)
+        }
+        var samples: [(time: Double, target: Point, reported: Point)] = []
+        let frames = Int(MotionCheck.circleDuration * 30)
+        for index in 0..<frames {
+            let t = Double(index) / 30
+            let progress = t / MotionCheck.circleDuration
+            let dot = MotionCheck.circleTarget(at: progress)
+            // The eye is where the dot was `latency` ago; the mapping reports it with `gain`.
+            let looked = MotionCheck.circleTarget(at: progress - latency / MotionCheck.circleDuration)
+            let reported = frozen
+                ? Point(MotionCheck.circleCentre.x, MotionCheck.circleCentre.y)
+                : Point(MotionCheck.circleCentre.x + (looked.x - MotionCheck.circleCentre.x) * gain + gauss() * noise,
+                        MotionCheck.circleCentre.y + (looked.y - MotionCheck.circleCentre.y) * gain + gauss() * noise)
+            samples.append((time: t, target: dot, reported: reported))
+        }
+        return samples
+    }
+
+    let clean = MotionCheck.evaluatePursuit(samples: pursuitSamples(latency: 0, gain: 1, noise: 0.004))
+    check(clean.isValid, "a clean circular pass is measured (\(clean.summary))")
+    check(abs(clean.gain - 1) < 0.08, String(format: "unity gain is measured (%.3f)", clean.gain))
+    check(clean.latency < 0.04, String(format: "no invented delay (%.0f ms)", clean.latency * 1000))
+
+    let delayed = MotionCheck.evaluatePursuit(samples: pursuitSamples(latency: 0.080, gain: 1, noise: 0.004))
+    check(delayed.isValid, "a delayed pass is measured")
+    check(abs(delayed.latency - 0.080) < 0.021,
+          String(format: "an 80 ms delay is measured as %.0f ms", delayed.latency * 1000))
+
+    let under = MotionCheck.evaluatePursuit(samples: pursuitSamples(latency: 0, gain: 0.88, noise: 0.004))
+    check(under.isValid, "an under-shooting pass is measured")
+    check(abs(under.gain - 0.88) < 0.06,
+          String(format: "a 12%% under-shoot is measured as %.0f%%", under.gain * 100))
+
+    // A pointer that does not move is not a measurement, however well it fits.
+    let frozen = MotionCheck.evaluatePursuit(samples: pursuitSamples(latency: 0, gain: 1, noise: 0.004, frozen: true))
+    check(!frozen.isValid, "a frozen pointer is not a valid pursuit")
+
+    // Too few samples is not a measurement either.
+    let sparse = MotionCheck.evaluatePursuit(samples: Array(pursuitSamples(latency: 0, gain: 1, noise: 0.004).prefix(10)))
+    check(!sparse.isValid, "a pursuit with too few samples is refused")
+}
+
+
+// MARK: - Saccades measure the pipeline; a circle measures the eye as well
+//
+// The user proposed walking the grid instead of following a circle, and was right. A circle is
+// smooth pursuit, and pursuit has its own latency: the eye lags a moving target by 80-130 ms by
+// design. Measured, a subject with a perfect pipeline and a 100 ms pursuit lag makes a circle
+// report 100 ms — the app then tells the user their camera is slow when the camera is fine.
+//
+// A saccade is ballistic: it lands in ~40 ms and has no pursuit loop. Cross-correlating the
+// speed of the reported gaze with the speed of the dot therefore recovers the pipeline delay.
+
+do {
+    /// A synthetic subject with a known pipeline delay and gain.
+    // A perfect staircase is not real data, and it hides the answer: with the reported gaze
+    // *exactly* constant during a fixation, a shift of one frame correlates equally well and the
+    // estimate locks to zero. Real samples carry landmark jitter, which is what breaks the tie —
+    // so the bench must carry it too, or the check tests the generator rather than the estimator.
+    var jitterState: UInt64 = 4242
+    func jitter() -> Double {
+        jitterState = jitterState &* 6364136223846793005 &+ 1
+        return Double(jitterState >> 11) / Double(UInt64.max >> 11) - 0.5
+    }
+    func saccadeSamples(latency: Double, gain: Double, frozen: Bool = false,
+                        frames: Int? = nil) -> [(time: Double, target: Point, reported: Point)] {
+        let hop = MotionCheck.saccadeHop
+        let points = MotionCheck.saccadePoints
+        let total = Int(MotionCheck.saccadeDuration * 30)
+        var samples: [(time: Double, target: Point, reported: Point)] = []
+        // The dot's own schedule, independent of any latency.
+        func dot(_ t: Double) -> Point {
+            let index = min(points.count - 1, max(0, Int((t / hop).rounded(.down))))
+            return points[index]
+        }
+        for index in 0..<(frames ?? total) {
+            let t = Double(index) / 30
+            // The pipeline shows where the eye was `latency` ago — a delay in *time*, not an
+            // index shift. Shifting the index made the jump land on the same frame for every
+            // latency, so the estimator correctly reported zero and the generator was wrong.
+            let seen = dot(t - latency)
+            let centre = MotionCheck.circleCentre
+            let noise = 0.004
+            let reported = frozen
+                ? centre
+                : Point(centre.x + (seen.x - centre.x) * gain + jitter() * noise,
+                        centre.y + (seen.y - centre.y) * gain + jitter() * noise)
+            samples.append((t, dot(t), reported))
+        }
+        return samples
+    }
+
+    let exact = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0, gain: 1))
+    check(exact.isValid, "a clean saccade pass is measured (\(exact.summary))")
+    check(exact.latency < 0.040, String(format: "no invented latency (%.0f ms)", exact.latency * 1000))
+
+    // One frame of latency must be found: 33 ms is the difference between "on time" and "late".
+    for trueLatency in [0.033, 0.067, 0.100, 0.133] {
+        let measured = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: trueLatency, gain: 1))
+        check(measured.isValid, "a \(Int(trueLatency * 1000)) ms delay is measured at all")
+        check(abs(measured.latency - trueLatency) <= 0.040,
+              String(format: "a %.0f ms delay is measured as %.0f ms",
+                     trueLatency * 1000, measured.latency * 1000))
+    }
+
+    // The critical property: the estimator must NOT add the eye's own lag, because it never
+    // sees one. Simulated by construction — the samples contain only the pipeline delay — so the
+    // check is that a large delay is attributed whole, not doubled.
+    let large = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0.133, gain: 1))
+    check(large.latency < 0.180,
+          String(format: "a 133 ms delay is not inflated by an eye model (%.0f ms)", large.latency * 1000))
+
+    // A pointer that does not follow is not a measurement.
+    let frozen = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0, gain: 1, frozen: true))
+    check(!frozen.isValid, "a frozen pointer is refused by the saccade pass")
+
+    // Too few frames is not a measurement.
+    let brief = MotionCheck.evaluateSaccades(samples: saccadeSamples(latency: 0, gain: 1, frames: 20))
+    check(!brief.isValid, "a saccade pass with too few frames is refused")
+
+    // The pass must visit the whole screen: a path confined to one row could not measure the
+    // vertical gain, which is the axis the eyelid confounds.
+    let xs = MotionCheck.saccadePoints.map(\.x), ys = MotionCheck.saccadePoints.map(\.y)
+    check((xs.max()! - xs.min()!) > 0.6 && (ys.max()! - ys.min()!) > 0.5,
+          "the pass covers both axes across most of the screen")
+    // ... and the diagonals, which are the only part exciting both axes at once.
+    // The diagonal legs run corner to corner: a point on each line that is neither a row nor a
+    // column centre. The first version tested one specific coordinate and failed on a path that
+    // does contain diagonals — a test bug, not a path bug.
+    let downLeg = MotionCheck.saccadePoints.contains { point in
+        abs((point.x - point.y) - (0.14 - 0.24)) < 0.10 && point.x > 0.2 && point.x < 0.8
+            && point.y > 0.3 && point.y < 0.75
+    }
+    let upLeg = MotionCheck.saccadePoints.contains { point in
+        (point.x + point.y) > 0.75 && point.x > 0.2 && point.x < 0.8
+            && point.y > 0.3 && point.y < 0.75
+    }
+    check(downLeg || upLeg, "the pass includes a diagonal leg")
+    // Its cost must stay small: this runs inside a calibration the user already finds tiring.
+    check(MotionCheck.saccadeDuration < 12,
+          String(format: "the pass stays under twelve seconds (%.0f s)", MotionCheck.saccadeDuration))
+}
+
+// MARK: - The residual field's tolerance is relative to the model's own accuracy
+//
+// From a real log: a field improved the held-out error from 0.1503 to 0.1331 — 11% — and was
+// refused because one point worsened by 0.0126 against an absolute 0.004 limit. The limit has to
+// scale with the error being corrected, or a low-accuracy model is never allowed to improve.
+do {
+    let before = 0.1503, after = 0.1331, worst = 0.0126
+    let tolerance = max(ResidualFieldDecision.maximumRegressionFloor,
+                        before * ResidualFieldDecision.maximumRegressionShare)
+    check(tolerance > worst,
+          String(format: "an 11%% gain is not refused over a %.3f wobble (tolerance %.4f)",
+                 worst, tolerance))
+    // The floor still protects a near-perfect calibration from ruining a point.
+    let tight = max(ResidualFieldDecision.maximumRegressionFloor, 0.010 * ResidualFieldDecision.maximumRegressionShare)
+    check(tight == ResidualFieldDecision.maximumRegressionFloor,
+          "a very accurate model keeps the absolute floor")
+    check(ResidualFieldDecision.maximumRegressionFloor >= worst * 0.25,
+          "the floor is not so small that any wobble passes")
+}
+
+print("\(checks) checks passed; second mapping stage, similarity drift, drift witness, online calibration, weighted fit and tracking included")

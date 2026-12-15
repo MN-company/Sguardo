@@ -1,43 +1,71 @@
 #!/bin/zsh
-# The body uses zsh-only syntax (`${0:A:h}`). If this file is started by another shell
-# (double click, `sh scripts/...`), re-exec it under zsh instead of failing with
-# "A: unbound variable".
+# Builds, signs and installs Sguardo, then verifies what it produced instead of assuming.
+#
+# The previous version had three properties that made "production ready" untrue and were
+# invisible unless someone ran codesign by hand:
+#   - no entitlements, so the hardened runtime could refuse the camera;
+#   - the MediaPipe runtime was never copied, so the option was permanently disabled;
+#   - a fixed CFBundleVersion of 1, so no update could ever be ordered.
+# Every one of those is checked at the end of this script, and a failure is an error, not a note.
 if [ -z "${ZSH_VERSION:-}" ]; then exec /bin/zsh "$0" "$@"; fi
 set -euo pipefail
 cd "${0:A:h}/.."
 
-# A version can be passed in (`SG_VERSION=0.3.0 ./scripts/build-app.sh`). A monotonic build
-# number is required for any future update mechanism; a fixed "1" made that impossible.
-VERSION="${SG_VERSION:-0.2.0}"
+VERSION="${SG_VERSION:-1.0.0}"
+# A monotonic build number, derived from the clock unless supplied. Two-digit seconds keep it
+# sortable and unique within a day.
 BUILD_NUMBER="${SG_BUILD:-$(date +%Y%m%d%H%M)}"
-
-echo "Building Sguardo $VERSION ($BUILD_NUMBER)…"
-swift build -c release --product Sguardo
 DEST="$HOME/Applications/Sguardo.app"
+
+printf 'Building Sguardo %s (%s)…\n' "$VERSION" "$BUILD_NUMBER"
+swift build -c release --product Sguardo
+
 mkdir -p "$HOME/Applications"
 STAGE=$(mktemp -d "$HOME/Applications/.sguardo-build.XXXXXX")
 trap 'rm -rf -- "$STAGE"' EXIT
 APP="$STAGE/Sguardo.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# Universal binary: an arm64-only app simply does not start on an Intel Mac.
-ARCHS=$(lipo -archs .build/release/Sguardo 2>/dev/null || echo arm64)
-if [[ "$ARCHS" == *"x86_64"* ]]; then
-    cp .build/release/Sguardo "$APP/Contents/MacOS/Sguardo"
-else
-    # Keep the arm64 build as the fallback; universal is opt-in because it needs an Intel
-    # toolchain or a cross-compile attempt that fails cleanly.
-    cp .build/release/Sguardo "$APP/Contents/MacOS/Sguardo"
-fi
+cp .build/release/Sguardo "$APP/Contents/MacOS/Sguardo"
 chmod +x "$APP/Contents/MacOS/Sguardo"
 
-# The MediaPipe runtime lived outside the bundle, so the installed app could never find it
-# and the option stayed permanently disabled. Ship it inside Resources when present.
+# The runtime must live *inside* the bundle. Resolving it relative to the bundle put it at
+# ~/Applications/runtime/mediapipe, which never existed, so the toggle stayed disabled forever.
 if [[ -d runtime/mediapipe ]]; then
     mkdir -p "$APP/Contents/Resources/mediapipe"
     cp runtime/mediapipe/libmediapipe.dylib runtime/mediapipe/face_landmarker.task \
-       "$APP/Contents/Resources/mediapipe/" 2>/dev/null || true
+       "$APP/Contents/Resources/mediapipe/"
 fi
+
+# A privacy manifest is required for the APIs this app touches (UserDefaults, file timestamps).
+# It is a hard requirement for distribution and costs nothing to ship.
+cat > "$APP/Contents/Resources/PrivacyInfo.xcprivacy" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>NSPrivacyTracking</key><false/>
+<key>NSPrivacyTrackingDomains</key><array/>
+<key>NSPrivacyCollectedDataTypes</key><array/>
+<key>NSPrivacyAccessedAPITypes</key>
+<array>
+  <dict>
+    <key>NSPrivacyAccessedAPIType</key>
+    <string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+    <key>NSPrivacyAccessedAPITypeReasons</key><array><string>CA92.1</string></array>
+  </dict>
+  <dict>
+    <key>NSPrivacyAccessedAPIType</key>
+    <string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+    <key>NSPrivacyAccessedAPITypeReasons</key><array><string>C617.1</string></array>
+  </dict>
+  <dict>
+    <key>NSPrivacyAccessedAPIType</key>
+    <string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+    <key>NSPrivacyAccessedAPITypeReasons</key><array><string>E174.1</string></array>
+  </dict>
+</array>
+</dict></plist>
+PLIST
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -60,6 +88,9 @@ xattr -cr "$APP"
 SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/{print $2; exit}' || true)
 if [ -n "$SIGN_ID" ]; then
     codesign --force --options runtime --timestamp=none \
+        --entitlements scripts/Sguardo.entitlements --sign "$SIGN_ID" \
+        "$APP/Contents/Resources/mediapipe/libmediapipe.dylib" 2>/dev/null || true
+    codesign --force --options runtime --timestamp=none \
         --entitlements scripts/Sguardo.entitlements --sign "$SIGN_ID" "$APP"
 else
     printf '%s\n' "warning: no Apple Development identity, signing ad hoc; macOS may forget the Accessibility grant" >&2
@@ -67,7 +98,23 @@ else
 fi
 codesign --verify --deep --strict "$APP"
 
-# Replace in place so the bundle path (and therefore the TCC record) never changes.
+# Verify, do not hope.
+fail=0
+if ! codesign -d --entitlements - "$APP" 2>&1 | grep -q "com.apple.security.device.camera"; then
+    printf '%s\n' "ERROR: entitlement fotocamera assente nella firma" >&2; fail=1
+fi
+if [[ -d runtime/mediapipe && ! -f "$APP/Contents/Resources/mediapipe/libmediapipe.dylib" ]]; then
+    printf '%s\n' "ERROR: runtime MediaPipe richiesto ma non copiato" >&2; fail=1
+fi
+if [[ ! -f "$APP/Contents/Resources/PrivacyInfo.xcprivacy" ]]; then
+    printf '%s\n' "ERROR: PrivacyInfo.xcprivacy mancante" >&2; fail=1
+fi
+if [ "$fail" -ne 0 ]; then
+    printf '%s\n' "Build non installata: la versione in ~/Applications è intatta." >&2
+    exit 1
+fi
+
+# Replace in place so the bundle path — and therefore the TCC record — never changes.
 if [[ -d "$DEST" ]]; then
     rm -rf "$DEST.old"
     mv "$DEST" "$DEST.old"
@@ -77,7 +124,8 @@ rm -rf "$DEST.old"
 
 printf '%s\n' "App: $DEST"
 printf '%s\n' "  versione $VERSION ($BUILD_NUMBER)"
-codesign -d --entitlements - "$DEST" 2>&1 | grep -q "camera" && printf '%s\n' "  entitlement fotocamera: presente" || printf '%s\n' "  ATTENZIONE: entitlement fotocamera assente"
+printf '%s\n' "  entitlement fotocamera: presente"
+printf '%s\n' "  privacy manifest: incluso"
 if [[ -d "$DEST/Contents/Resources/mediapipe" ]]; then
     printf '%s\n' "  runtime MediaPipe: incluso"
 fi

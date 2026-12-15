@@ -37,11 +37,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // disabled menu item is unreachable with the gaze.
                     keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                         if event.keyCode == 53 {                      // Escape
-                            Task { @MainActor in
-                                if model.calibrating { model.abortCalibration() }
-                            }
+                            Task { @MainActor in model.abortCurrentFlow() }
                             return nil
                         }
+                        // Space pauses a calibration and resumes it. Holding fifty fixations in
+                        // a row is the most eye-tiring part of the app and the only way out used
+                        // to be Escape, which discarded the work: a break had to be impossible.
+                        // Space is free here because during calibration nothing else wants it.
+                        // `isARepeat` matters more than it looks. Holding Space sends a keyDown
+                        // every ~100 ms, and each one used to toggle: the log shows pause and
+                        // resume alternating ten times a second, which reads as "the app froze
+                        // when I pressed Space". One press, one toggle.
+                        if event.keyCode == 49, model.machine.activity.isAbortable, !event.isARepeat {
+                            Task { @MainActor in model.toggleCalibrationPause() }
+                            return nil
+                        }
+                        if event.keyCode == 49, model.machine.activity.isAbortable { return nil }
                         let isLessThan = event.characters == "<"
                             || event.charactersIgnoringModifiers == "<"
                             || (event.keyCode == 10 && !event.modifierFlags.contains(.shift))
@@ -109,23 +120,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 struct Board: View {
     @ObservedObject var model: Model
-    private func tileContents(_ tile: Tile) -> some View {
-        VStack(spacing: 12) {
-            Text(tile.title).font(.system(size: 30, weight: .semibold)).multilineTextAlignment(.center)
-            Text(tile.subtitle).font(.system(size: 17)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            ProgressView(value: model.hover == tile.id ? model.progress : 0)
-                .tint(.cyan).frame(maxWidth: 200)
-                .accessibilityHidden(true)
-            Circle()
-                .fill(model.hover == tile.id ? Color.cyan : Color.white.opacity(0.45))
-                .frame(width: 9, height: 9)
-                .overlay(Circle().stroke(Color.black.opacity(0.4), lineWidth: 1))
-                .accessibilityHidden(true)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-    }
     private func statusPill(_ text: String, active: Bool) -> some View {
         let fill: Color = active ? Color.cyan.opacity(0.22) : Color.white.opacity(0.08)
         let foreground: Color = active ? .cyan : Color.secondary
@@ -143,7 +137,12 @@ struct Board: View {
         HStack(spacing: 10) {
             Text("SGUARDO").font(.headline).tracking(4)
             Spacer()
-            if !model.demo && !model.isPaused {
+            // The badges that used to live here — "SNAP 82%", "Tasto 3", "0.72 s" — changed on
+            // every frame. They were a constant reason to look at the top right corner, which
+            // is the corner the user asked to stop needing, and they told nothing actionable:
+            // the snapped key is already visible as the highlighted tile, the dwell is visible
+            // as its progress bar, and the snap strength is a setting. Kept behind diagnostics.
+            if model.showDiagnostics {
                 snappingBadges
             }
             Text(model.demo ? "DEMO" : (model.isPaused ? "IN PAUSA" : "SOLO LOCALE"))
@@ -165,17 +164,38 @@ struct Board: View {
         }
     }
 
+    /// White while calibrating, when the option is on. One place, read by the text colour too.
+    private var boardBackground: Color {
+        model.usesWhiteBoard ? Color(white: 0.97) : Color(red: 0.035, green: 0.06, blue: 0.09)
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                Color(red: 0.035, green: 0.06, blue: 0.09)
-                if model.calibrating {
-                    calibrationLayer(in: geo.size)
+                // Calibration runs on white.
+                //
+                // The screen is the largest light source in the room, and during calibration it
+                // is otherwise a dark surface reflecting nothing: the face is lit only by
+                // ambient light, which is the noisiest condition for landmark detection. A
+                // white screen puts roughly a stop of extra illumination on the face at 55 cm.
+                //
+                // The counter-effect is the pupil light reflex: a bright field constricts the
+                // pupil, and a 2.5 mm pupil has less edge to localise than a 6 mm one. The
+                // trade-off is unresolved without a live measurement, so the colour is a
+                // setting and defaults to white because the illumination gain is certain while
+                // the pupil loss depends on the person.
+                boardBackground
+                // One predicate decides what the board shows. It used to be `calibrating`,
+                // which was false during the guided test and the motion check — so those flows
+                // drew the keyboard and their target dot was never rendered. The app then said
+                // "look at each point" with nothing to look at.
+                if model.machine.activity.drawsStimulus {
+                    CalibrationOverlay(model: model, size: geo.size)
                 } else {
                     keyboardLayer(in: geo.size)
                 }
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(model.usesWhiteBoard ? Color.black : Color.white)
             .clipped()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -201,58 +221,10 @@ struct Board: View {
         }
     }
 
-    @ViewBuilder
     private func calibrationLayer(in size: CGSize) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(model.guidedActive ? "Sguardo / prova guidata" :
-                 (model.motionActive ? "Sguardo / verifica movimento" : "Sguardo / calibrazione locale"))
-                .font(.headline)
-            Text(model.calibrationMessage).font(.title3).lineLimit(2)
-            Text(model.foreground ? model.status
-                 : "Torna a Sguardo per riprendere la calibrazione.")
-                .font(.caption).foregroundStyle(.secondary)
-                .lineLimit(4)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Esc annulla la calibrazione")
-                .font(.caption).foregroundStyle(.tertiary)
-            if model.showDiagnostics && model.foreground {
-                Text(model.diagnosticsLabel).font(.caption).monospacedDigit()
-            }
-        }
-        .padding(20)
-        if model.guidedActive {
-            // The guided test drives its own target across the board.
-            Circle()
-                .fill(.cyan)
-                .frame(width: 28, height: 28)
-                .overlay(Circle().stroke(.white.opacity(0.6), lineWidth: 2))
-                .position(x: size.width * model.guidedTarget.x, y: size.height * model.guidedTarget.y)
-                .accessibilityLabel("Punto della prova guidata")
-        } else if model.motionActive {
-            // A moving dot, not a static ring: the eye must follow it to expose the lag.
-            Circle()
-                .fill(.cyan)
-                .frame(width: 26, height: 26)
-                .overlay(Circle().stroke(.white.opacity(0.5), lineWidth: 2))
-                .position(x: size.width * model.target.x, y: size.height * model.target.y)
-                .accessibilityLabel("Punto da seguire")
-        } else {
-            calibrationTarget
-                .position(x: size.width * model.target.x, y: size.height * model.target.y)
-        }
-    }
-
-    private var calibrationTarget: some View {
-        Circle()
-            .stroke(.cyan.opacity(0.2), lineWidth: 14)
-            .frame(width: 58, height: 58)
-            .overlay(
-                Circle()
-                    .trim(from: 0, to: model.calibrationProgress)
-                    .stroke(.cyan, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            )
-            .overlay(Circle().fill(.cyan).frame(width: 18, height: 18))
+        // Delegated to `CalibrationOverlay`, which puts the state at the fixation point instead
+        // of in the top-left corner the user has to look away from.
+        CalibrationOverlay(model: model, size: size)
     }
 
     @ViewBuilder
@@ -260,7 +232,11 @@ struct Board: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             composition
-            hintLine
+            // The confirmation of the last choice, next to the draft it belongs to.
+            HStack(spacing: 10) {
+                SelectionEcho(text: model.lastSelectionEcho, token: model.selectionToken)
+                hintLine
+            }
             statusLine
             if model.showDiagnostics && model.foreground {
                 Text(model.diagnosticsLabel).font(.caption).monospacedDigit()
@@ -278,16 +254,26 @@ struct Board: View {
     }
 
     private var composition: some View {
+        // The draft is the thing the user is *making*. It was a 74-point scroll box at the very
+        // top of a 32%-height header, above the tiles, which for a gaze user means looking away
+        // from the keyboard to check the result — repeatedly, and every check costs a saccade
+        // back down. It is now the largest text on the board, and the most recent line is
+        // anchored so the eye finds the caret without searching.
         ScrollViewReader { reader in
             ScrollView {
                 Text(model.text.isEmpty ? "La composizione appare qui." : model.text + "\u{200B}")
-                    .font(.system(size: 28, weight: .medium))
+                    .font(.system(size: 34, weight: .medium, design: .default))
+                    .tracking(0.5)
+                    .foregroundStyle(model.text.isEmpty ? Color.secondary : Color.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
                     .id("composition")
             }
-            .frame(height: 74)
+            .frame(height: 96)
             .onChange(of: model.text) { _, _ in
-                reader.scrollTo("composition", anchor: .bottom)
+                withAnimation(.easeOut(duration: 0.12)) {
+                    reader.scrollTo("composition", anchor: .bottom)
+                }
             }
         }
     }
@@ -310,9 +296,11 @@ struct Board: View {
         if model.screenReplyStage == .reading {
             return "Leggo lo schermo e preparo una risposta…"
         }
-        if model.isPaused { return "In pausa · premi Ctrl + < o fissa Riprendi" }
+        if model.isPaused { return "In pausa · tieni lo sguardo su Riprendi per un secondo" }
         if model.isDwellLocked {
-            return "SBLOCCO · guarda nella zona neutra in alto (circa ¼ di secondo)"
+            // The old text sent the eyes to the top of the screen. It no longer has to: holding
+            // a tile arms the keyboard. Say the cheaper thing first, the strip second.
+            return "SBLOCCO · tieni lo sguardo su un tasto per circa un secondo"
         }
         return "PRONTO · fissa il punto al centro di un riquadro"
     }
@@ -339,16 +327,24 @@ struct Board: View {
         // between tiles, and VoiceOver gets an explicit named action.
         Group {
             if tile.isEnabled {
-                Button { model.select(index) } label: { tileContents(tile) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(tile.title)
-                    .accessibilityHint(tile.subtitle)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction(named: "Seleziona") { model.select(index) }
-                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [])
-                    .disabled(model.calibrating)
+                Button { model.select(index) } label: {
+                    GazeTile(tile: tile, region: region,
+                             progress: model.hover == tile.id ? model.progress : 0,
+                             isSnapped: model.isSnapped(indexFor: tile.id),
+                             isArmed: !model.isDwellLocked,
+                             onWhite: model.calibrating && model.calibrationUsesWhiteBackground)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tile.title)
+                .accessibilityHint(tile.subtitle)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction(named: "Seleziona") { model.select(index) }
+                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [])
+                .disabled(model.calibrating)
             } else {
-                tileContents(tile)
+                GazeTile(tile: tile, region: region, progress: 0, isSnapped: false,
+                         isArmed: false,
+                         onWhite: model.calibrating && model.calibrationUsesWhiteBackground)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(tile.title)
                     .accessibilityHint(tile.subtitle)
@@ -356,35 +352,22 @@ struct Board: View {
             }
         }
         .frame(width: size.width * region.w, height: size.height * region.h)
-        .background(RoundedRectangle(cornerRadius: 24).fill(tileFill(for: tile)))
-        .overlay(RoundedRectangle(cornerRadius: 24).stroke(tileStroke(for: tile),
-                                                          lineWidth: model.hover == tile.id ? 2 : 1.5))
         .position(x: size.width * (region.x + region.w / 2),
                   y: size.height * (region.y + region.h / 2))
-    }
-
-    private func tileFill(for tile: Tile) -> Color {
-        if model.hover == tile.id { return Color.cyan.opacity(0.18) }
-        if model.isSnapped(indexFor: tile.id) { return Color.cyan.opacity(0.10) }
-        return Color.white.opacity(0.055)
-    }
-
-    private func tileStroke(for tile: Tile) -> Color {
-        // 0.12 white gave 1.36:1 on the background: the bottom edge of a key was invisible.
-        // The border is the target, so it is the one element that must clear 3:1.
-        if model.hover == tile.id { return .cyan }
-        if model.isSnapped(indexFor: tile.id) { return Color.cyan.opacity(0.55) }
-        return Color.white.opacity(0.38)
     }
 
     @ViewBuilder
     private func pointerView(at p: Point, in size: CGSize) -> some View {
         let snapped = model.snappedRegion != nil
+        // The ring is the uncertainty halo: it grows with sigma, which is honest but tiring.
+        // Measured against the fatigue complaint, a large bright circle that never stops moving
+        // is the loudest object on the screen, and it is telling the user something they cannot
+        // act on in the moment. It is now dim while travelling and replaced entirely by the
+        // tile highlight while snapped — the state the two cues encode is the same, and the
+        // quieter one is enough.
         let diameter = min(300, size.width * model.sigma * 2)
-        // Ring thickness carries the state (1 pt travelling, 2.5 pt snapped) so the only
-        // cue is not a low-contrast colour change.
         Circle()
-            .stroke(Color.cyan.opacity(0.75), lineWidth: snapped ? 2.5 : 1)
+            .stroke(Color.cyan.opacity(snapped ? 0.0 : 0.30), lineWidth: snapped ? 2.5 : 1)
             .frame(width: diameter, height: diameter)
             .overlay(
                 Circle()
