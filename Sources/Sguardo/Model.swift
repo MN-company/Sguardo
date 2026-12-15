@@ -1536,9 +1536,11 @@ struct Tile: Identifiable {
                                              neutral: neutral, dwell: max(0.58, duration))
         if chosen != nil { shadowCandidates += 1; shadowAnchor = raw }
         let scienceReleased = scienceAnchor.map { raw.distance($0) >= max(0.055, filter.residualSpread * 3) } ?? false
-        if scienceDecoder.update(time: time, layout: shadowGeneration, keyCount: masses.count,
-                                 scores: scores, anchorValid: isReady, released: scienceReleased && scores != nil,
-                                 neutral: neutral, dwell: max(0.58, duration)) != nil {
+        if !stable && inside {
+            scienceDecoder.noteMovement(time: time)
+        } else if scienceDecoder.update(time: time, layout: shadowGeneration, keyCount: masses.count,
+                                        scores: scores, anchorValid: isReady, released: scienceReleased && scores != nil,
+                                        neutral: neutral, dwell: max(0.58, duration)) != nil {
             scienceCandidates += 1; scienceAnchor = raw
         }
         observeFused(time: time, primary: scores, primaryNeutral: neutral, alternate: alternate,

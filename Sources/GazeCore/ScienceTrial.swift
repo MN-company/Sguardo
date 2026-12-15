@@ -196,8 +196,14 @@ public struct ScienceTrial {
                                      released: neutral && stable, neutral: neutral && stable)
         let previousHit = previous.update(time: time, layout: 1, keyCount: keyCount, scores: scores,
                                           anchorValid: true, released: false, neutral: neutral, dwell: dwellSeconds)
-        let scienceHit = science.update(time: time, layout: 1, keyCount: keyCount, scores: scores,
+        let scienceHit: Int?
+        if !stable && inside {
+            science.noteMovement(time: time)
+            scienceHit = nil
+        } else {
+            scienceHit = science.update(time: time, layout: 1, keyCount: keyCount, scores: scores,
                                         anchorValid: true, released: false, neutral: neutral, dwell: dwellSeconds)
+        }
         let elapsed = time-onset
         if measured {
             if let legacyHit, let key = Int(legacyHit) { a.hits.append((key,elapsed)) }

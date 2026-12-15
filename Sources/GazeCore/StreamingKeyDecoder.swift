@@ -106,6 +106,18 @@ public struct StreamingKeyDecoder: Sendable {
         }
     }
 
+    /// A valid but moving observation is neither a fixation nor a tracking dropout.
+    /// Cancel dwell and evidence without undoing a verified release. Missing samples
+    /// and discontinuities still force a fresh neutral witness.
+    public mutating func noteMovement(time: Double) {
+        guard time.isFinite, last.map({ time > $0 }) ?? true else { return }
+        if lastValid.map({ time - $0 > 0.15 }) ?? true {
+            latched = true; requiresNeutral = true; previousRelease = true
+        }
+        clearEvidence()
+        last = time; lastValid = time
+    }
+
     /// scores: keyCount key masses, then neutral and outside. The release boolean is
     /// a geometric witness supplied by the caller, never inferred from classifier scores.
     public mutating func update(time: Double, layout generation: UInt64, keyCount: Int,
@@ -130,7 +142,7 @@ public struct StreamingKeyDecoder: Sendable {
         }
         last = time
         let credit = previousValid && dt <= 0.15 ? dt : 0
-        let freshRelease = previousValid && !previousRelease && released
+        let freshRelease = (lastValid.map { time - $0 <= 0.15 } ?? false) && !previousRelease && released
         let next: [Double]
         switch mode {
         case .legacy:

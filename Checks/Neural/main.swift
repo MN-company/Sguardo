@@ -152,5 +152,18 @@ do {
     check(events == [0], "long gap requires fresh neutral even with stale release")
     feed(4,frames:30); feed(1,frames:45)
     check(events == [0,1], "recovery requires and accepts a fresh neutral witness")
+    feed(4,frames:30)
+    for _ in 0..<18 {
+        t += 1.0/30
+        decoder.noteMovement(time:t)
+    }
+    check(!decoder.latched && decoder.progress == 0, "observed movement preserves release but never earns dwell")
+    feed(2,frames:45)
+    check(events == [0,1,2], "normal saccade after neutral can select the next key")
+    feed(4,frames:30)
+    t += 1
+    decoder.noteMovement(time:t)
+    feed(3,frames:60,released:true)
+    check(events == [0,1,2], "first moving frame after a real gap cannot bypass the lock")
 }
 print("\(checks) experimental native decoder checks passed")

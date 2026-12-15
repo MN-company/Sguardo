@@ -16,3 +16,6 @@ Second tracker must provide >=75% usable unique frames relative to primary accep
 
 ## Synthetic comparisons
 Neural checks compare identical constant evidence at 15/30/60 FPS and test stale-release recovery. Core checks exercise a full ideal fixed-board trial, all-signal loss, missing reading phase and systematic adjacent-key bias. These are regression fixtures, not measured human performance. CI builds 1.1.0 with signed ad-hoc artifacts; no notarization or hardware validation.
+
+## CI #19 regression and correction
+The ideal-trace comparison exposed a real policy defect: unstable yet observed movement was sent to noteMissing, so a normal saccade lasting >150 ms re-latched the decoder immediately after neutral release. Science now distinguishes continuous valid movement from unavailable tracking: movement clears dwell/evidence without earning time or revoking a previous verified release; discontinuities still require a fresh neutral witness. Legacy streaming deliberately retains its original missing-on-motion behavior in the comparator. The regression checks that the original lockout is reproduced and that Science and reference Dwell decode every ideal target. No decision or coverage threshold was reduced. The legacy policy is not being certified as working by this test.

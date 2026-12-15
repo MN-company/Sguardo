@@ -2237,8 +2237,11 @@ do {
     }
     if let report = runScience(fps:30) {
         check(report.targetTrials == 8 && report.sufficientCoverage, "continuous science trial completes all targets")
-        check(report.baseline.correctTrials == 8 && report.previous.correctTrials == 8 && report.science.correctTrials == 8,
-              "all three policies decode an ideal controlled signal")
+        print("science ideal detailed: baseline=\(report.baseline), previous=\(report.previous), science=\(report.science)")
+        check(report.baseline.correctTrials == 8 && report.science.correctTrials == 8,
+              "reference dwell and corrected science decode all ideal targets")
+        check(report.previous.missedTrials == 8 && report.previous.correctTrials == 0,
+              "legacy streaming policy reproduces movement-as-dropout lockout on the ideal trace")
         check(report.science.readingActivations == 0 && report.science.releaseActivations == 0,
               "science trial counts true no-selection windows")
         check(report.fixationResiduals?.fixations == 8, "residual covariance is estimated per fixation")
