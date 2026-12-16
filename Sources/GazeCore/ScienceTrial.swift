@@ -188,16 +188,19 @@ public struct ScienceTrial {
         let evidence = CalibrationQuality.selectionEvidence(smooth, regions: regions, sigma: sigma)
         let mass = evidence.masses
         let n = Region("neutral", 0, 0, 1, 0.36).mass(smooth, sigma: sigma)
-        let scores: [Double]? = stable && inside ? mass+[n,max(0,1-mass.reduce(0,+)-n)] : nil
+        // An observed saccade cancels dwell but is not a camera outage.
+        // Assign all mass to outside, never credit neutral during motion.
+        let moving = Array(repeating: 0.0, count: keyCount + 1) + [1.0]
+        let scores: [Double]? = !inside ? nil : stable ? mass+[n,max(0,1-mass.reduce(0,+)-n)] : moving
         let key = inside && stable && mass[evidence.best] > 0.38 && evidence.margin > 0.10 ? String(evidence.best) : "uncertain"
         // This is the original Dwell core under the same fixed neutral-release protocol,
         // not a reconstruction of magnetic snap, language models or page navigation.
         let legacyHit = dwell.update(neutral ? nil : key, time: time, duration: dwellSeconds,
                                      released: neutral && stable, neutral: neutral && stable)
         let previousHit = previous.update(time: time, layout: 1, keyCount: keyCount, scores: scores,
-                                          anchorValid: true, released: false, neutral: neutral, dwell: dwellSeconds)
+                                          anchorValid: true, released: false, neutral: neutral && stable, dwell: dwellSeconds)
         let scienceHit = science.update(time: time, layout: 1, keyCount: keyCount, scores: scores,
-                                        anchorValid: true, released: false, neutral: neutral, dwell: dwellSeconds)
+                                        anchorValid: true, released: false, neutral: neutral && stable, dwell: dwellSeconds)
         let elapsed = time-onset
         if measured {
             if let legacyHit, let key = Int(legacyHit) { a.hits.append((key,elapsed)) }

@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @AppStorage(Camera.irisPreferenceKey) private var preferIris = false
     var body: some Scene {
         WindowGroup {
+            if CommandLine.arguments.contains("--pursuit-lab") || Bundle.main.bundleIdentifier == "local.sguardo.pursuitlab" { PursuitLab() } else {
             Board(model:model).frame(minWidth:1000,minHeight:700)
                 .onDisappear {
                     if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
@@ -64,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         return event
                     }
                 }
+            }
         }.windowStyle(.hiddenTitleBar)
         Settings {
             SettingsView(model: model)
